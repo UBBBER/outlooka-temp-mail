@@ -150,6 +150,30 @@ function ensureDb(env) {
          )`,
         `CREATE INDEX IF NOT EXISTS idx_messages_recipient_time
            ON messages(recipient, received_at DESC, id DESC)`,
+        `CREATE TABLE IF NOT EXISTS saved_numbers (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           owner_id INTEGER NOT NULL,
+           number TEXT NOT NULL,
+           country_slug TEXT NOT NULL,
+           country_name TEXT NOT NULL DEFAULT '',
+           label TEXT NOT NULL DEFAULT '',
+           status TEXT NOT NULL DEFAULT 'saved',
+           block_reason TEXT NOT NULL DEFAULT '',
+           last_seen_count INTEGER NOT NULL DEFAULT 0,
+           last_message_at_text TEXT NOT NULL DEFAULT '',
+           latest_code TEXT NOT NULL DEFAULT '',
+           last_hash TEXT NOT NULL DEFAULT '',
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL,
+           UNIQUE(owner_id, country_slug, number)
+         )`,
+        `CREATE INDEX IF NOT EXISTS idx_saved_numbers_owner_status
+           ON saved_numbers(owner_id, status, updated_at DESC)`,
+        `CREATE TABLE IF NOT EXISTS number_checks (
+           cache_key TEXT PRIMARY KEY,
+           payload TEXT NOT NULL,
+           fetched_at INTEGER NOT NULL
+         )`,
       ];
       for (const sql of stmts) await env.DB.prepare(sql).run();
       // Columns for pre-v2 databases (ignore "duplicate column" errors).
@@ -478,6 +502,204 @@ async function storeMessage(env, recipient, sender, raw) {
   return result.meta?.last_row_id;
 }
 
+
+// ---------- Numbers (receive-sms.cc) ----------
+const SMS_BASE = "https://receive-sms.cc";
+const SMS_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+export function stripTags(html) {
+  return cleanText(String(html || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|li|h\d)>/gi, "\n")
+    .replace(/<[^>]+>/g, " "));
+}
+
+function validSlug(slug) {
+  const v = String(slug || "").trim();
+  return /^[A-Za-z][A-Za-z-]{0,40}$/.test(v) ? v : "";
+}
+function validPhoneNumber(number) {
+  const v = String(number || "").replace(/\D/g, "");
+  return /^\d{5,15}$/.test(v) ? v : "";
+}
+export function extractSmsCode(text) {
+  return extractCode("", text || "");
+}
+
+export function parseCountries(html) {
+  const out = [];
+  const seen = new Set();
+  const re = /<a\b[^>]*href=["'](?:https?:\/\/receive-sms\.cc)?\/([A-Za-z][A-Za-z-]*)-Phone-Number\/?["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const slug = m[1];
+    if (seen.has(slug.toLowerCase())) continue;
+    const around = stripTags(String(html).slice(Math.max(0, m.index - 300), m.index + m[0].length + 500));
+    const inner = stripTags(m[2]);
+    const countMatch = around.match(/(\d[\d,]*)\s*(?:numbers?|phone numbers?|أرقام)/i)
+      || inner.match(/(\d[\d,]*)\s*$/);
+    let name = inner.replace(/\d[\d,]*\s*(?:numbers?)?\s*$/i, "").trim();
+    if (!name || /phone number/i.test(name)) {
+      name = slug.replace(/([a-z])([A-Z])/g, "$1 $2");
+      if (slug === "US") name = "United States";
+      if (slug === "UK") name = "United Kingdom";
+    }
+    seen.add(slug.toLowerCase());
+    out.push({ slug, name, count: countMatch ? Number(countMatch[1].replaceAll(",", "")) : null });
+  }
+  return out;
+}
+
+export function parseCountryNumbers(html, slug) {
+  const out = [];
+  const seen = new Set();
+  const escSlug = String(slug || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`<a\\b[^>]*href=["'](?:https?:\\/\\/receive-sms\\.cc)?\\/${escSlug}-Phone-Number\\/(\\d{5,15})\\/?["'][^>]*>([\\s\\S]*?)<\\/a>`, "gi");
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const number = m[1];
+    if (seen.has(number)) continue;
+    seen.add(number);
+    const around = stripTags(String(html).slice(m.index, m.index + m[0].length + 700));
+    const time = (around.match(/(\d+\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago|just now)/i) || [])[1] || "";
+    const count = (around.match(/(\d[\d,]*)\s*(?:messages?|sms)/i) || [])[1];
+    out.push({
+      number, country_slug: slug,
+      message_count: count ? Number(count.replaceAll(",", "")) : null,
+      last_message_at_text: time,
+    });
+  }
+  return out;
+}
+
+export function isNumberNotFound(html, status) {
+  const h = String(html || "");
+  return status === 404 || /Error 404 \(Not Found\)|404\s*\|\s*NOT FOUND/i.test(h);
+}
+export function isSiteBlocked(html, status) {
+  const h = String(html || "");
+  return status === 403 || status === 429 || /Attention Required! \| Cloudflare|cf-challenge|Just a moment/i.test(h);
+}
+
+export function parseNumberMessages(html) {
+  const messages = [];
+  const rows = String(html || "").match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
+  for (const row of rows) {
+    const cells = [...row.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((x) => stripTags(x[1]));
+    if (cells.length < 2) continue;
+    if (/^from$/i.test(cells[0]) && /^message$/i.test(cells[1])) continue;
+    const rowText = stripTags(row);
+    const time = (rowText.match(/(\d+\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago|just now)/i) || [])[1] || "";
+    let sender = cells[0].replace(time, "").trim();
+    let text = cells.slice(1).join("\n").replace(time, "").trim();
+    if (!text) continue;
+    messages.push({ sender, time, text, code: extractSmsCode(text) });
+  }
+  if (messages.length) return messages;
+  // Fallback: card-like markup "From X ... ago" followed by message text.
+  const plain = stripTags(html);
+  const re = /From\s+([^\n]{1,60}?)\s+(\d+\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago|just now)\s*\n([\s\S]*?)(?=\nFrom\s+|\nAbout This|$)/gi;
+  let m;
+  while ((m = re.exec(plain))) {
+    const text = cleanText(m[3]);
+    if (text) messages.push({ sender: cleanText(m[1]), time: m[2], text, code: extractSmsCode(text) });
+  }
+  return messages;
+}
+
+async function smsCacheGet(env, key, maxAgeMs) {
+  try {
+    const row = await env.DB.prepare("SELECT payload, fetched_at FROM number_checks WHERE cache_key=?1").bind(key).first();
+    if (row && Date.now() - Number(row.fetched_at) < maxAgeMs) return JSON.parse(row.payload);
+  } catch { /* cache is best-effort */ }
+  return null;
+}
+async function smsCacheSet(env, key, payload) {
+  try {
+    await env.DB.prepare(
+      "INSERT INTO number_checks(cache_key, payload, fetched_at) VALUES(?1, ?2, ?3) ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload, fetched_at=excluded.fetched_at"
+    ).bind(key, JSON.stringify(payload), Date.now()).run();
+  } catch { /* cache is best-effort */ }
+}
+
+async function fetchSmsSite(path) {
+  let res;
+  try {
+    res = await fetch(SMS_BASE + path, {
+      headers: {
+        "user-agent": SMS_UA,
+        "accept": "text/html,application/xhtml+xml",
+        "accept-language": "en-US,en;q=0.9",
+      },
+      redirect: "follow",
+    });
+  } catch {
+    throw Object.assign(new Error("مش قادر أوصل لموقع الأرقام دلوقتي، حاول تاني بعد شوية"), { status: 502 });
+  }
+  const html = await res.text();
+  if (isSiteBlocked(html, res.status)) {
+    throw Object.assign(new Error("موقع الأرقام حاجب طلبات السيرفر مؤقتًا، حاول تاني بعد شوية"), { status: 502, blocked: true });
+  }
+  return { status: res.status, html };
+}
+
+async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000) {
+  const key = `messages:${slug}:${number}:${page}`;
+  const cached = await smsCacheGet(env, key, maxAgeMs);
+  if (cached) return cached;
+  const path = page > 1
+    ? `/${slug}-Phone-Number/${number}_${page}.html`
+    : `/${slug}-Phone-Number/${number}`;
+  const { status, html } = await fetchSmsSite(path);
+  let result;
+  if (isNumberNotFound(html, status)) {
+    result = { valid: false, messages: [], error: "الرقم ده مش موجود على الموقع" };
+  } else {
+    const messages = parseNumberMessages(html);
+    const titleOk = new RegExp(`\\+?${number}\\s+Receive SMS`, "i").test(html);
+    result = { valid: titleOk || messages.length > 0, messages };
+    if (!result.valid) result.error = "مش قادر أقرأ صفحة الرقم، يمكن شكل الموقع اتغير";
+  }
+  await smsCacheSet(env, key, result);
+  if (page === 1) await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid });
+  return result;
+}
+
+function messageHash(msg) {
+  if (!msg) return "";
+  let h = 0;
+  const s = `${msg.sender}|${msg.time}|${msg.text}`;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  return String(h);
+}
+
+async function translateTextArabic(source) {
+  const chunks = [];
+  let rest = cleanText(source).slice(0, 8000);
+  while (rest.length > 450) {
+    let cut = rest.lastIndexOf("\n", 450);
+    if (cut < 200) cut = rest.lastIndexOf(" ", 450);
+    if (cut < 200) cut = 450;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) chunks.push(rest);
+  const parts = [];
+  for (const chunk of chunks) {
+    const apiUrl = "https://api.mymemory.translated.net/get?q="
+      + encodeURIComponent(chunk) + "&langpair=en|ar";
+    const res = await fetch(apiUrl);
+    if (!res.ok) throw new Error("translate http " + res.status);
+    const data = await res.json();
+    const translated = data?.responseData?.translatedText;
+    if (!translated || String(data.responseStatus) !== "200") throw new Error("translate api error");
+    parts.push(cleanText(translated));
+  }
+  return parts.join("\n\n");
+}
+
 // ---------- PWA assets ----------
 const ICON_192_B64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAD7klEQVR42u3bMU4cQRhEYW9rJJwQEK5EQuSMG/ggzn0FQiJCruDcB+EGZEQkSHsFMhythJAtDfLsTP9d30uc7k7X66qxlt3ZxfnbFyCU5hGAAAABAAIABAAIABAAIABAAIAAwGBMlT/8/vHWCXbC4fqu5OfeVfktkLCTIk4AoSdDpACCT4RIAQSfCJECCD4RIgUQfGwtQhN+JM/f1RtA8NFTGzThR3IbNOFHsgRN+JEsQRN+JEvQhB/JEjThR7IETfiRLEETfiRL0IQfyRL4k0hE03q0Elgrb034kSyBCQQTyO2P1BbQANAAbn+ktoAGgAZw+yO1BTQANIDbH6ktoAGgAQACmD8InEEaABoAIABAAIAAXoAR8yKsAaABAAIABAAIABAAIABAAIAAAAEAAgAEAAgAlGca4Us8X944yQ24erkngODncnz+lUWYBB/JIpR7Bzj8+CVxziZTgOMD/vr9m7R1xvFMqkkwVX/grw9P0tfBOVSlTAP862bRBv2Fv1ILtMrhf38QROjr5q8iQQkB9r9/RtRxleDPec5zz4wAM3l9eJq190mw7d6fe04E+A8RlrqlsOytX/E/JEr+Fkgb9HXrVw1/WQE+2wYweYYUwCQyeeIFMInc+vECaIN1wz8Sw/1BzNwDIkHm5BleAJPI5IkXwCQyeQigDUweAmgDk4cAXpBNHgIkTyKThwCxk8jkIUBkG7j1CbB4G4x06ws/AYacRCYPASInkclDgNg2cOsTYBMJemgDtz4BIieRyUOA2Elk8hAgtg3c+gSIbAOThwCxL8gmDwFiJ5FbnwCRk8jkIUBsG5g8BBi6Ddz6BDCJPgTdLzgJEDuJTB4CmERufQKkSuDWJ4BJ5NYngDYQ/rWZPIJtJPjb9hd8DRAnwsd/QYBYCUAAgAAAAQACAAQACAAQACAAQACAAAABAAIABAAIABAAGE2Aq5d7p+WsNAAQK4AWcEYaAEgWQAs4myWZKj/o58sbqRP8PAGIIPgEMIvgJRggAEAAgAAAAQACAAQACAAQACAAQACAAAABAAKAAPM5XN95Yuiez+RUA0ADAAQACAAQwIswIl6ANQA0gEcAAphBCJw/GgAaYE3bgJ5ufw0ADbCFdUAPt78GgAbY0j5g6/xpAGgALYDE23/RBiABqoXfBIIJ1KOVwFo5az1/OODU+WoVPiRwqly1Sh8Wwl9GABKgQo5a5Q8P4e9eABKg59y0kb4MhL9bAUiAHnOyO7s4f9viS+4fb500Nr8gW9KXhfB30wDaAD1chF0IQATBJwARBJ8ARBB8ApBB6AlACmEnAHBi/EkkCAAQACAAQACAAAABAAIABACG5A+WYxxxAoN9MQAAAABJRU5ErkJggg==";
 const ICON_512_B64 = "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAANVUlEQVR42u3cPW5U3baG0e1SSXbiwKElEiJn9MANIacLhESEdIGchrgHZI5IkNwFZyZAlixjoFx/a675jpFc6ep+OveUd635rLnrnJPTi/OHBQCIsvIRAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAA+7b2EfDU5fdPPgRo7O7dZx8Cy7Isy8npxfmDj8GABxAIAgDDHkAUCAAMfABBIAAw8AEEgQDA0AcQAwIAQx9ADAgADH0AMSAAMPgBIYAAwNAHxAACwOAHEAIIAIMfQAggAAx+ACGAADD4AYQAAsDgBxACvMLKR2D4AzhPbQDwoALYBggADH4AIdCRVwCGP4Bz1wYADyCAbYANAIY/gPNYAOBhA3Au9+AVgAcMoBWvBGwADH8A5zUCwMME4NzmkVcAHiCA1rwSsAEw/AGc5wgADwuAc10A4CEBcL4LAA8HAM55AeChAMB5LwA8DAA49wWAhwAA578A8McHwBwQAP7oAJgHAsAfGwBzQQD4IwNgPggAf1wAzAkB4I8KgHkhAPwxATA3BIA/IgDmhwAw/AEwRwQAAJAXAG7/AJgnYQFg+ANgroQFgOEPgPkSugEAAIICwO0fAHMmLAAMfwDMm7AAMPwBMHdCNwAAQFAAuP0DYP6EBYDhD4A5FLoBAACCAsDtHwDzyAYAAOgeAG7/AJhLYQFg+ANgPoVuAACAoABw+wfAnLIBAAC6B4DbPwDmlQ0AANA9ANz+AbAFsAEAALoHgNs/ALYANgAAQPcAcPsHwBbABgAAEAAAQLsAsP4HoIOq88wGAABsANQSACTMNRsAALABAAAEwADW/wB0VG2+2QAAgA0AACAAjsz6H4DOKs05GwAAsAEAAATAEVn/A5CgyryzAQAAGwAAQAAAAALgULz/ByBJhblnAwAANgAAgAAAAATAIXj/D0Ci0fPPBgAAbAAAAAEAAAgAAEAA7MwPAAFINnIO2gAAgA0AACAAAAABAAAIAABAAAAAAgAAEADP+e8AAIBx89AGAABsAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAAEAAAgAAAAHa39hHw3I83H30I0Mzbn198CAgADHxI/54LAgSAAwEI/v4LAQGAwQ8IAQQABj8gBOjMfwrA8AdwVggAfKEBZ4YzQwDgiww4OxAAzOHu/VdfYEAEIAASh//j/wTYNQKcJwKAyZxdXy1n11c+CGCnc8SlQgAwye3/b19ggF0uECJAADDR8LcNALa99SMAmHz4+2ID2976dzlvEACoe6DRuSACBACT3f5fW/qA4S8CBACNhr9tALCPi4AIEACEHwJAxq1fBAgAmtz+bQPA8EcAED78HQyQMfgP8R23BRAATD78D31IAH1v/SJAAODAAAJu/SJAANDs9m8bACJ+W5ffPvjQBQDdvlwiAAz/f51Nhr8AoPEXTQTAHIP/2MMfAUDANsArAXDrX5Zlub+5NfwFACMj4P7m1jYADP6jD38EAAWMjAAhADm3fsNfACACbAMgbPjf39wa/gKAyhHglQBkDH4rfwQAZb6sXglAv9g2/Pta+wh6R8CIgXx2feXQAIMfGwBsAwDDHwFATASMOLjA8N/trDD8BQANI8APBGGuwe+HfggApv+SeyUAdaPZ8BcA2AbYBkDQ8LfyFwDYBtgGQIHBb+WPACDiEBAB4NaPAGBwBHglAG79CABsA1ofgpB26zf8EQDYBkDY8LfyRwBgGwAFBr+VPwIAEWAbgFu/Wz8CgLoR4JUAuPUjALANaH14wswRa/gjALANgKDhb+WPAMA2AAoMfit/BAAiwDYAt37Dn5LWPgJ2PXxGDOSz6yuHHwY/2ACQuA3wSgDDHwQABSLADwQx/Ht+xxAAYBsAix/6IQCg3GElAuj2jBn+CACmiwCvBDD85/wOIQBg2tuLVwLM/DwZ/AgAbANsA3DrBwGAbYBtAG79IAAQAbYBtHhWDH8EADER4JUAhr+VPwIA24CjH/BCgNHPhcGPAMA2wDYAt34QANgGiADc+kEAIALaDQHybv2GPwIANjgkbQPo9Le28kcAgG0ABQa/lT8IAGwDbAPc+g1/BADYBogAt/65wxUEACJg0uGBWz8IACh0sxIBhr9bPwIAbAMoPvj90A8EALYBtgFu/YY/CABsA0SA4T93gIIAgAIRIARqDH4rfxAABEeAbYBbv1s/CABsA2wD3Prd+kEAIAJsA9z6DX8QAEREgFcChv+szxAIAJj09uaVwNyfp8GPAADbANsAt34QAGAbYBvg1g8CAESAbUCLz8rwRwBASAR4JWD4j34WQABA2DbAK4Ean4vBjwAA2wDbgKBbv+EPv619BPB7IIwYyI//mqkDyeAHGwAoEQEpg9DwBwQAPBsSXgn0+vfqh34gAKD8bbH7DwT90A8EANgGhG0DrPxBAIBtQNg2wMofBACIgKBtgJU/CABoEQFeCbj1gwAA24DWt2m3fhAAgG1Ayf/fDH8QAGAbEDT8rfxBAEBsBFTZBlj5gwCA6AhIfCXg1g8CAFhyXgm49YMAAMK2AX7oBwIACNsGWPmDAACK3173Oayt/EEAABPdZPcxtK38oae1jwCON9hG/GL/8V/ztYPV4AcbACBsG2D4gwAAGg28Td7l+6EfCACg6a33pSHvh34gAICAG/DTYW/lD3n8CBCKhMDIHwga/GADAARuAwx/EACAQSlsQAAAIsC/DxAAgJuz4Q8CADBIu4ULCADAUHXrBwEAGLBu/SAAABHg1g8CAEi8cRv+IACAoAFs5Q8CAJh4G7DNP2fwgwAAGmwDXvPPGf4gAIDJI+Dp/+3//jkrfxAAwAQRsMlAd+sHAQAEbQM2/d+79YMAABpvA16KAIMfBADQaBuwyWA3/EEAAA0jAEAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAACAAAQAACAAAAABAClvP35xYcAOHsQAACAAAAABAAAIACa8C4OcOYgAAAAAaDIAZw1CAAAQAAocwBnjAAAAAQACh3A2SIA8EUFnCkIAHxhAWcJAgBfXMAZggDAFxhwdiAA8EUGnBkIAHyhAWcFY619BHlf7B9vPvowAINfACAEAIMfAYAQAAx+BAB5B4EgAAMfAYCDAoCG/KcAAEAAAAACAAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAAACAAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAYKYAuHv32acPQLxR89AGAABsAAAAAQAACAAAQAAAAAIAABAAAIAAeIn/LgAAko2cgzYAAGADAAAIAABAAAAAAmAv/BAQgESj558NAADYAAAAAgAAEACH4ncAACSpMPdsAADABgAAEAAAgAA4JL8DACBBlXlnAwAANgAAgAA4Mq8BAOis0pyzAQAAGwAAQAAM4DUAAB1Vm282AABgAwAACIBBvAYAoJOKc80GAABsANQSACTMMxsAALABAAAEwGBeAwAws8pzzAYAAGwA1BMAJMwvGwAAsAFQUQCQMLdsAADABkBNAUDCvLIBAAAbAFUFAAlzygYAAGwA1BUAJMynlQ8ZAPLmklcAABBo2gCwBQDAPLIBAABSAsAWAABzKHQDIAIAMH8CAwAACA0AWwAAzJ3QDYAIAMC8CQwAEQCAORMaAABAaADYAgBgvoRuAEQAAOZKYACIAADMk9AAAABCA8AWAABzJHQDIAIAMD8CA0AEAGBuhAaACADAvAgNABEAgDkRGgAiAADzITQARAAA5kLwfw+ACAAgeR6s/NEBMAcEgD8+AM5/AeAhAMC5LwA8DAA47wWAhwIA57wA8HAA4HwXAB4SAJzrAsDDAoDzvIyT04vzBx/Dv11+/+RDADD4bQA8RAA4twWAhwkA5/VkvALYglcCAAa/DYCHDADnsgDwsAHgPK7PK4A98EoAwOC3AfAQAuDctQGwDQDA4BcAQgAAg78ArwA8rADOUxsAbAMADH4BgBAAMPgFAEIAwOAXAAgBAINfACAEAAx+AYAYADD0BQBCADD4EQCIAcDQRwAgBgBDHwGAGAAMfQQAggAw8BEACALAwEcAIAoAwx4BgEAADHgEAADwp5WPAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAB/YLedeg4DjVT3IAAAAASUVORK5CYII=";
@@ -620,6 +842,14 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
 .swatch[data-theme-pick="purple"]{background:#a78bfa}.swatch[data-theme-pick="amber"]{background:#fbbf24}
 .swatch[data-theme-pick="rose"]{background:#fb7185}
 .themeName{font-size:13px;color:var(--muted)}
+.numGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.numCard{background:var(--msg);border:1px solid var(--border);border-radius:16px;padding:14px}
+.numCard.hasNew{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.numBig{direction:ltr;text-align:left;font-size:22px;font-weight:900;letter-spacing:1px;word-break:break-all}
+.countryCard{cursor:pointer;text-align:right;width:100%}
+.numTab.active{background:var(--accent);color:var(--onAccent)}
+.smsMsg{border:1px solid var(--border);border-radius:14px;padding:12px;margin:10px 0;background:var(--msg)}
+.smsText{line-height:1.8;word-break:break-word;white-space:pre-wrap}
 </style></head><body>
 
 <section id="loginView" class="loginWrap hidden">
@@ -649,6 +879,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
     <button class="navBtn" data-view="dashboard" onclick="showView('dashboard')">📊 لوحة التحكم</button>
     <button class="navBtn" data-view="inbox" onclick="showView('inbox')">📥 صندوق البريد</button>
     <button class="navBtn" data-view="addresses" onclick="showView('addresses')">✉️ عناويني</button>
+    <button class="navBtn" data-view="numbers" onclick="showView('numbers')">📱 أرقام</button>
     <button class="navBtn hidden" id="usersNav" data-view="users" onclick="showView('users')">👥 المستخدمون</button>
     <button class="navBtn" data-view="settings" onclick="showView('settings')">⚙️ الإعدادات</button>
     <div class="sideFoot">
@@ -719,6 +950,62 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
         <p class="muted" id="quotaLabel"></p>
       </div>
       <div class="card"><h2 style="margin-top:0">كل العناوين</h2><div id="addrList"></div></div>
+    </section>
+
+
+    <section id="view-numbers" class="view hidden">
+      <h1>📱 أرقام</h1>
+      <div class="row" style="margin-bottom:10px">
+        <button class="secondary small numTab" data-numtab="browse" onclick="showNumTab('browse')">🌍 تصفح</button>
+        <button class="secondary small numTab" data-numtab="generate" onclick="showNumTab('generate')">🎲 توليد</button>
+        <button class="secondary small numTab" data-numtab="saved" onclick="showNumTab('saved')">⭐ المحفوظة</button>
+        <button class="secondary small numTab" data-numtab="blocked" onclick="showNumTab('blocked')">🚫 المحظورة</button>
+        <button class="secondary small" id="soundBtn" onclick="toggleSound()">🔔 الصوت شغال</button>
+      </div>
+      <p class="muted" id="numbersStatus"></p>
+      <div id="recentNumbers"></div>
+
+      <div id="numtab-browse" class="numPane">
+        <div class="card">
+          <h2 style="margin-top:0">البلاد</h2>
+          <input id="countrySearch" placeholder="ابحث عن بلد…" style="width:100%" oninput="renderCountries()">
+          <div id="countriesGrid" class="numGrid" style="margin-top:12px"></div>
+        </div>
+        <div class="card hidden" id="browseCard">
+          <h2 style="margin-top:0" id="browseTitle">الأرقام</h2>
+          <div id="browseNumbers" class="numGrid"></div>
+          <div class="row" style="margin-top:12px">
+            <button class="secondary small" onclick="browsePage(-1)">السابق</button>
+            <span id="browsePageLabel" class="muted"></span>
+            <button class="secondary small" onclick="browsePage(1)">التالي</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="numtab-generate" class="numPane hidden">
+        <div class="card">
+          <h2 style="margin-top:0">🎲 توليد أرقام</h2>
+          <p class="muted">بنغيّر آخر 3 أرقام من الرقم الأساسي ونتأكد إن الرقم موجود فعلًا. اللي يطلع إيرور بيروح المحظورة تلقائيًا.</p>
+          <div class="row">
+            <input id="genBase" value="12543207595" dir="ltr" style="text-align:left;flex:2" inputmode="numeric">
+            <input id="genSlug" value="US" dir="ltr" style="text-align:left;width:90px" title="كود البلد">
+            <input id="genCount" type="number" min="1" max="20" value="10" style="width:90px" title="العدد">
+            <button id="genBtn" onclick="generateNumbers()">توليد وفحص</button>
+          </div>
+        </div>
+        <div id="genResults" class="numGrid"></div>
+      </div>
+
+      <div id="numtab-saved" class="numPane hidden">
+        <div class="row"><button class="secondary small" onclick="refreshSavedNumbers(true)">🔄 فحص الرسائل الجديدة</button></div>
+        <div id="savedNumbers" class="numGrid" style="margin-top:10px"></div>
+      </div>
+
+      <div id="numtab-blocked" class="numPane hidden">
+        <div id="blockedNumbers" class="numGrid"></div>
+      </div>
+
+      <div id="numberDetail" class="card hidden"></div>
     </section>
 
     <section id="view-users" class="view hidden">
@@ -893,6 +1180,7 @@ function showView(name){
   if(name==="dashboard")loadDashboard();
   if(name==="inbox"){loadAddrFilter();if(me.role==="admin")loadUserFilter();loadInbox()}
   if(name==="addresses")loadAddresses();
+  if(name==="numbers")loadNumbers();
   if(name==="users")loadUsers();
   if(name==="settings")loadSettings();
 }
@@ -1126,6 +1414,305 @@ async function changePassword(){
     })});
     $("curPass").value="";$("newPass").value="";toast("اتغيرت كلمة السر ✅");
   }catch(e){toast(e.message)}
+}
+
+
+// ---------- Numbers UI ----------
+var numState={tab:"browse",countries:[],browseSlug:"",browseName:"",browsePage:1,candidates:[],saved:[],blocked:[],current:null,messages:[],msgTimer:null,pollTimer:null,audio:null,translations:{}};
+function soundOn(){try{return localStorage.getItem("rdb-num-sound")!=="0"}catch(e){return true}}
+function renderSoundBtn(){var b=$("soundBtn");if(b)b.textContent=soundOn()?"🔔 الصوت شغال":"🔕 الصوت مقفول"}
+function toggleSound(){try{localStorage.setItem("rdb-num-sound",soundOn()?"0":"1")}catch(e){}renderSoundBtn();if(soundOn())beep()}
+function beep(){
+  if(!soundOn())return;
+  try{
+    if(!numState.audio)numState.audio=new (window.AudioContext||window.webkitAudioContext)();
+    var ctx=numState.audio; if(ctx.state==="suspended")ctx.resume();
+    [880,1174].forEach(function(freq,i){
+      var o=ctx.createOscillator(),g=ctx.createGain();
+      o.frequency.value=freq;o.type="sine";
+      g.gain.setValueAtTime(0.001,ctx.currentTime+i*0.16);
+      g.gain.exponentialRampToValueAtTime(0.25,ctx.currentTime+i*0.16+0.03);
+      g.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+i*0.16+0.15);
+      o.connect(g);g.connect(ctx.destination);
+      o.start(ctx.currentTime+i*0.16);o.stop(ctx.currentTime+i*0.16+0.16);
+    });
+  }catch(e){}
+}
+document.addEventListener("pointerdown",function initAudio(){
+  try{if(!numState.audio&&window.AudioContext)numState.audio=new AudioContext()}catch(e){}
+},{once:true});
+
+function flagFor(slug){
+  var map={US:"🇺🇸",UK:"🇬🇧",Belgium:"🇧🇪",HongKong:"🇭🇰",Canada:"🇨🇦",Germany:"🇩🇪",France:"🇫🇷",Spain:"🇪🇸",Italy:"🇮🇹",Netherlands:"🇳🇱",Poland:"🇵🇱",Romania:"🇷🇴",Russia:"🇷🇺",Ukraine:"🇺🇦",India:"🇮🇳",Indonesia:"🇮🇩",Philippines:"🇵🇭",Vietnam:"🇻🇳",Thailand:"🇹🇭",Malaysia:"🇲🇾",Singapore:"🇸🇬",Japan:"🇯🇵",Korea:"🇰🇷",China:"🇨🇳",Australia:"🇦🇺",Brazil:"🇧🇷",Mexico:"🇲🇽",Egypt:"🇪🇬",SaudiArabia:"🇸🇦",UAE:"🇦🇪",Turkey:"🇹🇷",Sweden:"🇸🇪",Norway:"🇳🇴",Finland:"🇫🇮",Denmark:"🇩🇰",Austria:"🇦🇹",Switzerland:"🇨🇭",Portugal:"🇵🇹",Greece:"🇬🇷",Czech:"🇨🇿",Hungary:"🇭🇺",Ireland:"🇮🇪",Israel:"🇮🇱",SouthAfrica:"🇿🇦",Nigeria:"🇳🇬",Kenya:"🇰🇪",Pakistan:"🇵🇰",Bangladesh:"🇧🇩"};
+  return map[slug]||"🌍";
+}
+function numStatus(t){var el=$("numbersStatus");if(el)el.textContent=t||""}
+function showNumTab(tab){
+  numState.tab=tab;
+  document.querySelectorAll(".numPane").forEach(function(el){el.classList.add("hidden")});
+  $("numtab-"+tab).classList.remove("hidden");
+  document.querySelectorAll(".numTab").forEach(function(b){b.classList.toggle("active",b.getAttribute("data-numtab")===tab)});
+  if(tab==="saved"||tab==="blocked")loadSavedNumbers();
+}
+async function loadNumbers(){
+  renderSoundBtn();showNumTab(numState.tab||"browse");renderRecentNumbers();
+  if(!numState.countries.length)loadCountries();
+  loadSavedNumbers();
+  if(!numState.pollTimer){
+    numState.pollTimer=setInterval(function(){
+      if(document.visibilityState==="visible"&&!$("view-numbers").classList.contains("hidden"))refreshSavedNumbers(false);
+    },20000);
+  }
+}
+async function loadCountries(){
+  numStatus("بيجيب البلاد…");
+  try{
+    var d=await api("/api/numbers/countries");
+    numState.countries=d.countries||[];renderCountries();numStatus("");
+  }catch(e){numStatus(e.message);toast(e.message)}
+}
+function renderCountries(){
+  var q=($("countrySearch").value||"").trim().toLowerCase();
+  var list=numState.countries.filter(function(c){return !q||c.name.toLowerCase().includes(q)||c.slug.toLowerCase().includes(q)});
+  $("countriesGrid").innerHTML=list.length?list.map(function(c){
+    return '<button class="numCard countryCard" data-slug="'+esc(c.slug)+'" data-name="'+esc(c.name)+'" onclick="browseCountry(this.dataset.slug,this.dataset.name,1)">'
+      +'<div style="font-size:26px">'+flagFor(c.slug)+'</div><b>'+esc(c.name)+'</b>'
+      +'<div class="muted">'+(c.count!=null?c.count+" رقم":"")+'</div></button>';
+  }).join(""):'<p class="muted">مفيش بلاد مطابقة.</p>';
+}
+async function browseCountry(slug,name,page){
+  numState.browseSlug=slug;numState.browseName=name||slug;numState.browsePage=page||1;
+  $("browseCard").classList.remove("hidden");
+  $("browseTitle").textContent=flagFor(slug)+" أرقام "+numState.browseName;
+  $("browsePageLabel").textContent="صفحة "+numState.browsePage;
+  $("browseNumbers").innerHTML='<p class="muted">بيجيب الأرقام…</p>';
+  try{
+    var d=await api("/api/numbers/browse?slug="+encodeURIComponent(slug)+"&page="+numState.browsePage);
+    $("browseNumbers").innerHTML=d.numbers.length?d.numbers.map(function(n){
+      return numberCardHtml({number:n.number,country_slug:slug,country_name:numState.browseName,
+        last_message_at_text:n.last_message_at_text,message_count:n.message_count});
+    }).join(""):'<p class="muted">مفيش أرقام في الصفحة دي.</p>';
+  }catch(e){$("browseNumbers").innerHTML='<p class="muted">'+esc(e.message)+'</p>'}
+  $("browseCard").scrollIntoView({behavior:"smooth"});
+}
+function browsePage(delta){
+  var next=Math.max(1,numState.browsePage+delta);
+  browseCountry(numState.browseSlug,numState.browseName,next);
+}
+function savedRecordFor(number,slug){
+  return numState.saved.concat(numState.blocked).find(function(r){
+    return r.number===number&&r.country_slug===slug&&(me.role!=="admin"||r.owner_id===me.id);
+  });
+}
+function numberCardHtml(n){
+  var rec=n.id?n:savedRecordFor(n.number,n.country_slug);
+  var status=rec?rec.status:"";
+  var label=(rec&&rec.label)||n.label||"";
+  var code=(rec&&rec.latest_code)||n.latest_code||"";
+  var hasNew=!!(rec&&rec._hasNew);
+  var attrs=' data-number="'+esc(n.number)+'" data-slug="'+esc(n.country_slug)+'" data-name="'+esc(n.country_name||"")+'" data-id="'+(rec?rec.id:"")+'"';
+  return '<article class="numCard'+(hasNew?" hasNew":"")+'">'
+    +'<div class="row" style="justify-content:space-between"><span>'+flagFor(n.country_slug)+' '+esc(n.country_name||n.country_slug)+'</span>'
+    +(hasNew?'<span class="newPill">رسالة جديدة</span>':"")
+    +(status?'<span class="pill">'+({saved:"محفوظ",used:"استخدمته",blocked:"محظور"}[status]||status)+'</span>':"")
+    +(me.role==="admin"&&rec&&rec.owner_username?'<span class="pill">👤 '+esc(rec.owner_username)+'</span>':"")
+    +'</div>'
+    +(label?'<div style="font-weight:800;margin-top:6px">🏷️ '+esc(label)+'</div>':"")
+    +'<div class="numBig" style="margin:8px 0">+'+esc(n.number)+'</div>'
+    +'<div class="meta">'+(n.last_message_at_text||(rec&&rec.last_message_at_text)||"")
+    +(n.message_count!=null?" · "+n.message_count+" رسالة":"")+'</div>'
+    +codeChipHtml(code)
+    +'<div class="row" style="margin-top:10px">'
+    +'<button class="small"'+attrs+' onclick="openNumber(this.dataset.number,this.dataset.slug,this.dataset.name)">فتح الرسائل</button>'
+    +'<button class="secondary small" data-number="'+esc(n.number)+'" onclick="copyText(this.dataset.number)">📋 نسخ الرقم</button>'
+    +(status!=="blocked"
+      ?'<button class="secondary small"'+attrs+' onclick="saveNumber(this.dataset)">'+(rec?"تسمية":"حفظ / تسمية")+'</button>'
+       +'<button class="secondary small"'+attrs+' data-status="used" onclick="setNumberStatus(this.dataset,this.dataset.status)">استخدمته</button>'
+       +'<button class="danger small"'+attrs+' data-status="blocked" onclick="setNumberStatus(this.dataset,this.dataset.status)">حظر</button>'
+      :'<button class="secondary small"'+attrs+' data-status="saved" onclick="setNumberStatus(this.dataset,this.dataset.status)">إلغاء الحظر</button>')
+    +(rec?'<button class="danger small" data-id="'+rec.id+'" onclick="deleteSavedNumber(this.dataset.id)">حذف</button>':"")
+    +'</div></article>';
+}
+async function generateNumbers(){
+  var btn=$("genBtn");btn.disabled=true;btn.textContent="بيولد ويفحص…";
+  numStatus("بنفحص الأرقام واحد واحد، استنى شوية…");
+  try{
+    var d=await api("/api/numbers/generate",{method:"POST",body:JSON.stringify({
+      base:$("genBase").value.trim(),slug:$("genSlug").value.trim()||"US",
+      count:Number($("genCount").value)||10})});
+    numState.candidates=d.candidates||[];
+    $("genResults").innerHTML=numState.candidates.length?numState.candidates.map(function(n){
+      return numberCardHtml({number:n.number,country_slug:n.country_slug,country_name:n.country_name,
+        latest_code:n.latest_code,last_message_at_text:n.last_message_at_text});
+    }).join(""):'<p class="muted">مفيش أرقام صالحة في المحاولة دي، جرّب تاني.</p>';
+    numStatus("اتفحص "+d.checked+" رقم: "+numState.candidates.length+" شغال، و"+d.blocked+" راح المحظورة.");
+    loadSavedNumbers();
+  }catch(e){numStatus(e.message);toast(e.message)}
+  btn.disabled=false;btn.textContent="توليد وفحص";
+}
+async function loadSavedNumbers(){
+  try{
+    var d=await api("/api/numbers/saved");
+    var all=d.numbers||[];
+    var prevNew={};
+    numState.saved.forEach(function(r){if(r._hasNew)prevNew[r.id]=true});
+    numState.saved=all.filter(function(r){return r.status!=="blocked"});
+    numState.saved.forEach(function(r){if(prevNew[r.id])r._hasNew=true});
+    numState.blocked=all.filter(function(r){return r.status==="blocked"});
+    renderSavedNumbers();
+  }catch(e){toast(e.message)}
+}
+function renderSavedNumbers(){
+  var group=function(list){
+    if(me.role!=="admin")return list.map(numberCardHtml).join("");
+    var groups={},order=[];
+    list.forEach(function(r){var k=r.owner_username||"غير مصنفة";if(!groups[k]){groups[k]=[];order.push(k)}groups[k].push(r)});
+    return order.map(function(k){
+      return '<h3 class="groupHead" style="grid-column:1/-1">👤 '+esc(k)+' ('+groups[k].length+')</h3>'+groups[k].map(numberCardHtml).join("");
+    }).join("");
+  };
+  $("savedNumbers").innerHTML=numState.saved.length?group(numState.saved)
+    :'<p class="muted">لسه مفيش أرقام محفوظة. ولّد أو تصفح واحفظ اللي يعجبك.</p>';
+  $("blockedNumbers").innerHTML=numState.blocked.length?group(numState.blocked)
+    :'<p class="muted">مفيش أرقام محظورة.</p>';
+}
+async function saveNumber(ds){
+  var label=prompt("اسم للرقم ده (اختياري، مثال: أوبر 1)");
+  if(label===null)return;
+  try{
+    await api("/api/numbers/saved",{method:"POST",body:JSON.stringify({
+      number:ds.number,slug:ds.slug,country_name:ds.name,label:label,status:"saved"})});
+    toast("اتحفظ الرقم ⭐");loadSavedNumbers();
+  }catch(e){toast(e.message)}
+}
+async function setNumberStatus(ds,status){
+  try{
+    if(ds.id){
+      await api("/api/numbers/saved/"+ds.id,{method:"PATCH",body:JSON.stringify({status:status})});
+    }else{
+      await api("/api/numbers/saved",{method:"POST",body:JSON.stringify({
+        number:ds.number,slug:ds.slug,country_name:ds.name,status:status})});
+    }
+    toast(status==="blocked"?"اتحظر الرقم 🚫":status==="used"?"اتعلم كمستخدم ✅":"اتحفظ الرقم ⭐");
+    loadSavedNumbers();
+  }catch(e){toast(e.message)}
+}
+async function deleteSavedNumber(id){
+  if(!confirm("حذف الرقم ده من المحفوظة؟"))return;
+  try{await api("/api/numbers/saved/"+id,{method:"DELETE"});loadSavedNumbers();toast("اتحذف")}
+  catch(e){toast(e.message)}
+}
+function recentNumbersList(){
+  try{return JSON.parse(localStorage.getItem("rdb-recent-numbers")||"[]")}catch(e){return[]}
+}
+function pushRecentNumber(number,slug,name){
+  var list=recentNumbersList().filter(function(r){return !(r.number===number&&r.slug===slug)});
+  list.unshift({number:number,slug:slug,name:name||slug});
+  try{localStorage.setItem("rdb-recent-numbers",JSON.stringify(list.slice(0,8)))}catch(e){}
+  renderRecentNumbers();
+}
+function renderRecentNumbers(){
+  var el=$("recentNumbers");if(!el)return;
+  var list=recentNumbersList();
+  el.innerHTML=list.length?'<div class="row" style="margin:8px 0"><span class="muted">آخر أرقام فتحتها:</span>'
+    +list.map(function(r){
+      return '<button class="secondary small" data-number="'+esc(r.number)+'" data-slug="'+esc(r.slug)+'" data-name="'+esc(r.name)+'" onclick="openNumber(this.dataset.number,this.dataset.slug,this.dataset.name)">'+flagFor(r.slug)+' <span class="ltr">+'+esc(r.number)+'</span></button>';
+    }).join("")+'</div>':"";
+}
+async function openNumber(number,slug,name){
+  numState.current={number:number,slug:slug,name:name||slug,page:1};
+  numState.translations={};
+  pushRecentNumber(number,slug,name);
+  var rec=savedRecordFor(number,slug);
+  if(rec)rec._hasNew=false;
+  renderSavedNumbers();
+  await loadNumberMessages();
+  if(numState.msgTimer)clearInterval(numState.msgTimer);
+  numState.msgTimer=setInterval(function(){
+    if(document.visibilityState==="visible"&&!$("view-numbers").classList.contains("hidden")
+      &&!$("numberDetail").classList.contains("hidden"))loadNumberMessages(true);
+  },15000);
+}
+function closeNumber(){
+  $("numberDetail").classList.add("hidden");
+  if(numState.msgTimer){clearInterval(numState.msgTimer);numState.msgTimer=null}
+}
+async function loadNumberMessages(quiet){
+  var cur=numState.current;if(!cur)return;
+  var box=$("numberDetail");box.classList.remove("hidden");
+  if(!quiet)box.innerHTML='<p class="muted">بيجيب رسائل +'+esc(cur.number)+'…</p>';
+  try{
+    var d=await api("/api/numbers/messages?slug="+encodeURIComponent(cur.slug)
+      +"&number="+encodeURIComponent(cur.number)+"&page="+cur.page);
+    var prevFirst=numState.messages.length?numState.messages[0].text+"|"+numState.messages[0].sender:"";
+    numState.messages=d.messages||[];
+    var first=numState.messages.length?numState.messages[0].text+"|"+numState.messages[0].sender:"";
+    if(quiet&&prevFirst&&first&&first!==prevFirst){
+      beep();toast("📩 رسالة جديدة على +"+cur.number);
+    }
+    renderNumberDetail();
+  }catch(e){
+    box.innerHTML='<div class="row"><button class="secondary small" onclick="closeNumber()">← رجوع</button></div>'
+      +'<h2 class="ltr" style="text-align:left">+'+esc(cur.number)+'</h2><p class="muted">'+esc(e.message)+'</p>';
+    if(!quiet)toast(e.message);
+  }
+}
+function renderNumberDetail(){
+  var cur=numState.current;
+  var attrs=' data-number="'+esc(cur.number)+'" data-slug="'+esc(cur.slug)+'" data-name="'+esc(cur.name)+'"';
+  $("numberDetail").innerHTML=
+    '<div class="row"><button class="secondary small" onclick="closeNumber()">← رجوع</button>'
+    +'<button class="secondary small" onclick="loadNumberMessages()">🔄 تحديث</button>'
+    +'<span class="muted">بيتحدث كل 15 ثانية</span></div>'
+    +'<h2 style="margin:10px 0 2px">'+flagFor(cur.slug)+' <span class="ltr">+'+esc(cur.number)+'</span></h2>'
+    +'<div class="row"><button class="secondary small" data-number="'+esc(cur.number)+'" onclick="copyText(this.dataset.number)">📋 نسخ الرقم</button>'
+    +'<button class="secondary small"'+attrs+' onclick="saveNumber(this.dataset)">⭐ حفظ / تسمية</button>'
+    +'<button class="secondary small"'+attrs+' data-status="used" onclick="setNumberStatus(this.dataset,this.dataset.status)">استخدمته</button>'
+    +'<button class="danger small"'+attrs+' data-status="blocked" onclick="setNumberStatus(this.dataset,this.dataset.status)">حظر</button></div>'
+    +(numState.messages.length?numState.messages.map(function(m,i){
+      var tr=numState.translations[i];
+      return '<article class="smsMsg"><div class="meta">من: <span class="ltr">'+esc(m.sender)+'</span>'
+        +(m.time?' · '+esc(m.time):"")+'</div>'
+        +codeChipHtml(m.code)
+        +'<div class="smsText">'+esc(tr?tr.text:m.text)+'</div>'
+        +'<div class="row" style="margin-top:8px"><button class="secondary small" data-idx="'+i+'" onclick="translateSms(this.dataset.idx)">'
+        +(tr?"عرض الأصل":"🌐 ترجمة للعربي")+'</button></div></article>';
+    }).join(""):'<p class="muted">لسه مفيش رسائل على الرقم ده.</p>')
+    +'<div class="row" style="margin-top:12px">'
+    +'<button class="secondary small" onclick="numberMsgPage(-1)">السابق</button>'
+    +'<span class="muted">صفحة '+cur.page+'</span>'
+    +'<button class="secondary small" onclick="numberMsgPage(1)">التالي</button></div>';
+}
+function numberMsgPage(delta){
+  numState.current.page=Math.max(1,numState.current.page+delta);
+  numState.translations={};loadNumberMessages();
+}
+async function translateSms(idx){
+  idx=Number(idx);
+  if(numState.translations[idx]){delete numState.translations[idx];renderNumberDetail();return}
+  var m=numState.messages[idx];if(!m)return;
+  toast("بيترجم…");
+  try{
+    var d=await api("/api/numbers/translate",{method:"POST",body:JSON.stringify({text:m.text})});
+    numState.translations[idx]={text:d.translated_text};
+    renderNumberDetail();
+  }catch(e){toast(e.message)}
+}
+async function refreshSavedNumbers(manual){
+  try{
+    var d=await api("/api/numbers/refresh",{method:"POST",body:"{}"});
+    var fresh=(d.numbers||[]).filter(function(r){return r.has_new});
+    if(fresh.length){
+      beep();
+      fresh.forEach(function(r){toast("📩 رسالة جديدة على +"+r.number+(r.latest_code?" — الكود "+r.latest_code:""))});
+    }else if(manual){toast("مفيش رسائل جديدة")}
+    await loadSavedNumbers();
+    fresh.forEach(function(r){
+      var rec=numState.saved.find(function(x){return x.id===r.id});
+      if(rec)rec._hasNew=true;
+    });
+    if(fresh.length)renderSavedNumbers();
+  }catch(e){if(manual)toast(e.message)}
 }
 
 // PWA install
@@ -1437,6 +2024,215 @@ async function handleApi(request, env, url) {
       return json({ ok: true, translated_text: translatedText, cached: false });
     } catch {
       return json({ error: "الترجمة مش متاحة دلوقتي، حاول تاني بعد شوية" }, 502);
+    }
+  }
+
+
+  // Numbers (receive-sms.cc)
+  if (url.pathname.startsWith("/api/numbers/")) {
+    try {
+      if (url.pathname === "/api/numbers/countries" && request.method === "GET") {
+        const cached = await smsCacheGet(env, "countries", 6 * 3600_000);
+        if (cached) return json({ countries: cached, cached: true });
+        const { html } = await fetchSmsSite("/Countries/");
+        const countries = parseCountries(html);
+        if (!countries.length) return json({ error: "مش قادر أقرأ قائمة البلاد، يمكن شكل الموقع اتغير" }, 502);
+        await smsCacheSet(env, "countries", countries);
+        return json({ countries, cached: false });
+      }
+
+      if (url.pathname === "/api/numbers/browse" && request.method === "GET") {
+        const slug = validSlug(url.searchParams.get("slug"));
+        const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
+        if (!slug) return json({ error: "بلد غير صحيحة" }, 400);
+        const key = `browse:${slug}:${page}`;
+        const cached = await smsCacheGet(env, key, 10 * 60_000);
+        if (cached) return json({ numbers: cached, cached: true });
+        const path = page > 1 ? `/${slug}-Phone-Number/Page/${page}` : `/${slug}-Phone-Number/`;
+        const { status, html } = await fetchSmsSite(path);
+        if (isNumberNotFound(html, status)) return json({ error: "البلد أو الصفحة دي مش موجودة" }, 404);
+        const numbers = parseCountryNumbers(html, slug);
+        await smsCacheSet(env, key, numbers);
+        return json({ numbers, cached: false });
+      }
+
+      if (url.pathname === "/api/numbers/messages" && request.method === "GET") {
+        const slug = validSlug(url.searchParams.get("slug"));
+        const number = validPhoneNumber(url.searchParams.get("number"));
+        const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
+        if (!slug || !number) return json({ error: "رقم أو بلد غير صحيحة" }, 400);
+        const result = await fetchNumberPage(env, slug, number, page, 30_000);
+        if (!result.valid) {
+          // Mark saved copies blocked so they stop being offered.
+          if (page === 1) {
+            const scope = isAdmin ? "" : " AND owner_id=?3";
+            await env.DB.prepare(
+              `UPDATE saved_numbers SET status='blocked', block_reason='غير موجود', updated_at=?1
+               WHERE country_slug=?2 AND number=?4${scope}`
+            ).bind(Date.now(), slug, user.id, number).run().catch(() => {});
+          }
+          return json({ error: result.error || "الرقم ده مش موجود على الموقع" }, 404);
+        }
+        return json({ messages: result.messages, page });
+      }
+
+      if (url.pathname === "/api/numbers/generate" && request.method === "POST") {
+        const base = validPhoneNumber(body.base);
+        const slug = validSlug(body.slug || "US");
+        const count = Math.max(1, Math.min(20, Number(body.count) || 10));
+        if (!base || base.length < 6 || !slug) return json({ error: "الرقم الأساسي أو البلد غير صحيحة" }, 400);
+        const prefix = base.slice(0, -3);
+        const mine = await env.DB.prepare(
+          "SELECT number FROM saved_numbers WHERE owner_id=?1 AND country_slug=?2"
+        ).bind(user.id, slug).all();
+        const skip = new Set((mine.results || []).map((r) => r.number));
+        const candidates = [];
+        let blocked = 0, checked = 0, attempts = 0;
+        const tried = new Set();
+        while (candidates.length < count && attempts < count * 4 && checked < 40) {
+          attempts++;
+          const suffix = String(Math.floor(Math.random() * 1000)).padStart(3, "0");
+          const number = prefix + suffix;
+          if (tried.has(number) || skip.has(number) || number === base) continue;
+          tried.add(number);
+          const known = await smsCacheGet(env, `check:${slug}:${number}`, 24 * 3600_000);
+          let valid;
+          let latest = null;
+          if (known) {
+            valid = !!known.valid;
+            if (valid) {
+              const page = await fetchNumberPage(env, slug, number, 1, 30_000);
+              latest = page.messages?.[0] || null;
+            }
+          } else {
+            checked++;
+            const page = await fetchNumberPage(env, slug, number, 1, 0);
+            valid = !!page.valid;
+            latest = page.messages?.[0] || null;
+            if (checked < 40 && candidates.length < count) {
+              await new Promise((r) => setTimeout(r, 350));
+            }
+          }
+          if (valid) {
+            candidates.push({
+              number, country_slug: slug,
+              country_name: slug === "US" ? "United States" : slug,
+              latest_code: latest?.code || "",
+              last_message_at_text: latest?.time || "",
+            });
+          } else {
+            blocked++;
+            const now = Date.now();
+            await env.DB.prepare(
+              `INSERT INTO saved_numbers(owner_id, number, country_slug, country_name, status, block_reason, created_at, updated_at)
+               VALUES(?1, ?2, ?3, ?4, 'blocked', 'غير موجود', ?5, ?5)
+               ON CONFLICT(owner_id, country_slug, number) DO UPDATE SET status='blocked', block_reason='غير موجود', updated_at=excluded.updated_at`
+            ).bind(user.id, number, slug, slug === "US" ? "United States" : slug, now).run();
+          }
+        }
+        return json({ candidates, blocked, checked: tried.size });
+      }
+
+      if (url.pathname === "/api/numbers/saved" && request.method === "GET") {
+        const status = url.searchParams.get("status") || "";
+        const where = [];
+        const binds = [];
+        if (!isAdmin) { where.push("s.owner_id=?"); binds.push(user.id); }
+        if (["saved", "used", "blocked"].includes(status)) { where.push("s.status=?"); binds.push(status); }
+        const rows = await env.DB.prepare(
+          `SELECT s.*, u.username AS owner_username FROM saved_numbers s
+           LEFT JOIN users u ON u.id=s.owner_id
+           ${where.length ? "WHERE " + where.join(" AND ") : ""}
+           ORDER BY s.updated_at DESC, s.id DESC LIMIT 500`
+        ).bind(...binds).all();
+        return json({ numbers: rows.results || [] });
+      }
+
+      if (url.pathname === "/api/numbers/saved" && request.method === "POST") {
+        const number = validPhoneNumber(body.number);
+        const slug = validSlug(body.slug || body.country_slug);
+        const status = ["saved", "used", "blocked"].includes(body.status) ? body.status : "saved";
+        if (!number || !slug) return json({ error: "رقم أو بلد غير صحيحة" }, 400);
+        const now = Date.now();
+        await env.DB.prepare(
+          `INSERT INTO saved_numbers(owner_id, number, country_slug, country_name, label, status, created_at, updated_at)
+           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+           ON CONFLICT(owner_id, country_slug, number) DO UPDATE SET
+             country_name=CASE WHEN excluded.country_name<>'' THEN excluded.country_name ELSE saved_numbers.country_name END,
+             label=CASE WHEN excluded.label<>'' THEN excluded.label ELSE saved_numbers.label END,
+             status=excluded.status, updated_at=excluded.updated_at`
+        ).bind(user.id, number, slug, String(body.country_name || "").slice(0, 80),
+          String(body.label || "").slice(0, 80), status, now).run();
+        const row = await env.DB.prepare(
+          "SELECT * FROM saved_numbers WHERE owner_id=?1 AND country_slug=?2 AND number=?3"
+        ).bind(user.id, slug, number).first();
+        return json({ ok: true, number: row }, 201);
+      }
+
+      const savedMatch = url.pathname.match(/^\/api\/numbers\/saved\/(\d+)$/);
+      if (savedMatch && (request.method === "PATCH" || request.method === "DELETE")) {
+        const id = Number(savedMatch[1]);
+        const row = await env.DB.prepare("SELECT * FROM saved_numbers WHERE id=?1").bind(id).first();
+        if (!row || (!isAdmin && row.owner_id !== user.id)) return json({ error: "الرقم مش موجود" }, 404);
+        if (request.method === "DELETE") {
+          await env.DB.prepare("DELETE FROM saved_numbers WHERE id=?1").bind(id).run();
+          return json({ ok: true });
+        }
+        const label = body.label !== undefined ? String(body.label).slice(0, 80) : row.label;
+        const status = ["saved", "used", "blocked"].includes(body.status) ? body.status : row.status;
+        await env.DB.prepare(
+          "UPDATE saved_numbers SET label=?1, status=?2, updated_at=?3 WHERE id=?4"
+        ).bind(label, status, Date.now(), id).run();
+        return json({ ok: true });
+      }
+
+      if (url.pathname === "/api/numbers/refresh" && request.method === "POST") {
+        const rows = await env.DB.prepare(
+          isAdmin
+            ? "SELECT * FROM saved_numbers WHERE status IN ('saved','used') ORDER BY updated_at DESC LIMIT 30"
+            : "SELECT * FROM saved_numbers WHERE owner_id=?1 AND status IN ('saved','used') ORDER BY updated_at DESC LIMIT 30"
+        ).bind(...(isAdmin ? [] : [user.id])).all();
+        const results = [];
+        for (const row of rows.results || []) {
+          try {
+            const page = await fetchNumberPage(env, row.country_slug, row.number, 1, 30_000);
+            if (!page.valid) {
+              await env.DB.prepare(
+                "UPDATE saved_numbers SET status='blocked', block_reason='غير موجود', updated_at=?1 WHERE id=?2"
+              ).bind(Date.now(), row.id).run();
+              results.push({ id: row.id, number: row.number, has_new: false, blocked: true, latest_code: "" });
+              continue;
+            }
+            const first = page.messages?.[0] || null;
+            const hash = messageHash(first);
+            const hasNew = !!row.last_hash && !!hash && hash !== row.last_hash;
+            const latestCode = first?.code || row.latest_code || "";
+            await env.DB.prepare(
+              `UPDATE saved_numbers SET last_seen_count=?1, last_message_at_text=?2,
+                 latest_code=?3, last_hash=?4, updated_at=?5 WHERE id=?6`
+            ).bind(page.messages.length, first?.time || "", latestCode, hash || row.last_hash, Date.now(), row.id).run();
+            results.push({ id: row.id, number: row.number, has_new: hasNew, latest_code: latestCode,
+              last_message_at_text: first?.time || "" });
+          } catch (e) {
+            results.push({ id: row.id, number: row.number, has_new: false, error: e.message, latest_code: row.latest_code || "" });
+          }
+        }
+        return json({ numbers: results });
+      }
+
+      if (url.pathname === "/api/numbers/translate" && request.method === "POST") {
+        const text = String(body.text || "").trim();
+        if (!text) return json({ error: "مفيش نص يترجم" }, 400);
+        try {
+          return json({ ok: true, translated_text: await translateTextArabic(text) });
+        } catch {
+          return json({ error: "الترجمة مش متاحة دلوقتي، حاول تاني بعد شوية" }, 502);
+        }
+      }
+
+      return json({ error: "مش موجود" }, 404);
+    } catch (e) {
+      return json({ error: e.message || "حصل خطأ في خدمة الأرقام" }, e.status || 502);
     }
   }
 
