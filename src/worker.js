@@ -1,7 +1,33 @@
+// Outlooka Temp Mail v2 — multi-user, admin + users, PWA.
+// One Cloudflare Worker + D1. See README.md.
 const DOMAIN = "outlooka.shop";
 const MAX_PER_ADDRESS = 10;
 const MAX_RAW_BYTES = 2_000_000;
 const SESSION_DAYS = 30;
+const PBKDF2_ITERATIONS = 120_000;
+const DEFAULT_QUOTA = 50;
+const MAX_FAILED_LOGINS = 5;
+const LOCK_MS = 15 * 60_000;
+
+// American first names only (mixed male/female) for generated addresses.
+const AMERICAN_NAMES = [
+  "james","mary","john","patricia","robert","jennifer","michael","linda","william","elizabeth",
+  "david","barbara","richard","susan","joseph","jessica","thomas","sarah","charles","karen",
+  "daniel","nancy","matthew","lisa","anthony","betty","mark","margaret","donald","sandra",
+  "steven","ashley","paul","kimberly","andrew","emily","joshua","michelle","kevin","dorothy",
+  "brian","amanda","george","melissa","timothy","deborah","ronald","stephanie","jason","rebecca",
+  "edward","laura","jeffrey","sharon","ryan","cynthia","jacob","kathleen","gary","amy",
+  "nicholas","shirley","eric","angela","jonathan","helen","stephen","anna","larry","brenda",
+  "justin","pamela","scott","nicole","brandon","emma","benjamin","samantha","samuel","katherine",
+  "gregory","christine","alexander","debra","frank","rachel","patrick","carolyn","raymond","janet",
+  "jack","maria","dennis","olivia","jerry","heather","tyler","diane","aaron","julie",
+  "jose","joyce","adam","victoria","nathan","kelly","henry","christina","douglas","lauren",
+  "zachary","joan","kyle","evelyn","noah","judith","ethan","andrea","jeremy","hannah",
+  "walter","megan","keith","cheryl","christian","jacqueline","roger","martha","terry","madison",
+  "austin","teresa","sean","gloria","gerald","sara","carl","janice","harold","grace",
+  "jordan","julia","bryan","judy","billy","theresa","bruce","rose","logan","beverly",
+  "alan","denise","albert","marilyn","willie","amber","arthur","danielle","lawrence","abigail",
+];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -19,6 +45,12 @@ function b64url(bytes) {
   return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 
+function b64urlDecode(str) {
+  const b64 = String(str).replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (String(str).length % 4)) % 4);
+  const bin = atob(b64);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
 async function hmac(secret, value) {
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return b64url(await crypto.subtle.sign("HMAC", key, enc.encode(value)));
@@ -31,28 +63,134 @@ function safeEqual(a, b) {
   return diff === 0;
 }
 
-async function makeSession(env) {
+// ---------- passwords (PBKDF2) ----------
+async function hashPassword(password, saltB64, iterations = PBKDF2_ITERATIONS) {
+  const salt = saltB64 ? b64urlDecode(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey("raw", enc.encode(String(password)), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+    key,
+    256
+  );
+  return { hash: b64url(bits), salt: b64url(salt), iterations };
+}
+
+async function verifyPassword(password, user) {
+  const { hash } = await hashPassword(password, user.salt, user.iterations || PBKDF2_ITERATIONS);
+  return safeEqual(hash, user.password_hash);
+}
+
+// ---------- sessions ----------
+async function makeSession(env, userId) {
   const exp = Date.now() + SESSION_DAYS * 86400_000;
-  const payload = String(exp);
+  const payload = `${userId}.${exp}`;
   return `${payload}.${await hmac(env.SESSION_SECRET, payload)}`;
 }
 
-async function isAuthed(request, env) {
-  if (!env.ADMIN_PASSWORD || !env.SESSION_SECRET) return false;
-  const cookie = request.headers.get("cookie") || "";
-  const match = cookie.match(/(?:^|;\s*)tm_session=([^;]+)/);
-  if (!match) return false;
-  const [exp, sig] = decodeURIComponent(match[1]).split(".");
-  if (!exp || !sig || Number(exp) < Date.now()) return false;
-  return safeEqual(sig, await hmac(env.SESSION_SECRET, exp));
+function sessionCookie(value, maxAge) {
+  return `tm_session=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
 }
 
+async function sessionUser(request, env) {
+  if (!env.SESSION_SECRET) return null;
+  const cookie = request.headers.get("cookie") || "";
+  const match = cookie.match(/(?:^|;\s*)tm_session=([^;]+)/);
+  if (!match) return null;
+  const parts = decodeURIComponent(match[1]).split(".");
+  if (parts.length !== 3) return null;
+  const [uid, exp, sig] = parts;
+  if (!/^\d+$/.test(uid) || Number(exp) < Date.now()) return null;
+  if (!safeEqual(sig, await hmac(env.SESSION_SECRET, `${uid}.${exp}`))) return null;
+  const user = await env.DB.prepare(
+    "SELECT id, username, role, quota, disabled FROM users WHERE id=?1"
+  ).bind(Number(uid)).first();
+  if (!user || user.disabled) return null;
+  return user;
+}
+
+// ---------- DB setup / migration / admin bootstrap ----------
+const dbReady = new WeakMap();
+
+function ensureDb(env) {
+  let p = dbReady.get(env.DB);
+  if (!p) {
+    p = (async () => {
+      const stmts = [
+        `CREATE TABLE IF NOT EXISTS users (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+           password_hash TEXT NOT NULL,
+           salt TEXT NOT NULL,
+           iterations INTEGER NOT NULL,
+           role TEXT NOT NULL DEFAULT 'user',
+           quota INTEGER NOT NULL DEFAULT ${DEFAULT_QUOTA},
+           disabled INTEGER NOT NULL DEFAULT 0,
+           failed_attempts INTEGER NOT NULL DEFAULT 0,
+           locked_until INTEGER NOT NULL DEFAULT 0,
+           created_at INTEGER NOT NULL
+         )`,
+        `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+        `CREATE TABLE IF NOT EXISTS addresses (
+           address TEXT PRIMARY KEY,
+           created_at INTEGER NOT NULL,
+           last_used_at INTEGER NOT NULL,
+           owner_id INTEGER
+         )`,
+        `CREATE TABLE IF NOT EXISTS messages (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           recipient TEXT NOT NULL,
+           sender TEXT NOT NULL DEFAULT '',
+           subject TEXT NOT NULL DEFAULT '',
+           body_text TEXT NOT NULL DEFAULT '',
+           body_html TEXT NOT NULL DEFAULT '',
+           code TEXT NOT NULL DEFAULT '',
+           received_at INTEGER NOT NULL,
+           owner_id INTEGER
+         )`,
+        `CREATE INDEX IF NOT EXISTS idx_messages_recipient_time
+           ON messages(recipient, received_at DESC, id DESC)`,
+      ];
+      for (const sql of stmts) await env.DB.prepare(sql).run();
+      // Columns for pre-v2 databases (ignore "duplicate column" errors).
+      for (const sql of [
+        "ALTER TABLE addresses ADD COLUMN owner_id INTEGER",
+        "ALTER TABLE messages ADD COLUMN owner_id INTEGER",
+      ]) {
+        try { await env.DB.prepare(sql).run(); } catch { /* already exists */ }
+      }
+      // Bootstrap admin on first run.
+      const count = await env.DB.prepare("SELECT COUNT(*) AS c FROM users").first();
+      if (count && Number(count.c) === 0 && env.ADMIN_PASSWORD) {
+        const { hash, salt, iterations } = await hashPassword(env.ADMIN_PASSWORD);
+        try {
+          await env.DB.prepare(
+            `INSERT INTO users(username, password_hash, salt, iterations, role, quota, created_at)
+             VALUES('admin', ?1, ?2, ?3, 'admin', -1, ?4)`
+          ).bind(hash, salt, iterations, Date.now()).run();
+        } catch { /* raced with another isolate; admin already created */ }
+      }
+    })();
+    dbReady.set(env.DB, p);
+  }
+  return p;
+}
+
+async function getSetting(env, key, fallback = null) {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?1").bind(key).first();
+  return row ? row.value : fallback;
+}
+
+async function setSetting(env, key, value) {
+  await env.DB.prepare(
+    "INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+  ).bind(key, String(value)).run();
+}
+
+// ---------- addresses ----------
 function randomLocal() {
-  const words = ["nova", "orbit", "pixel", "rapid", "luna", "echo", "vortex", "neon", "atlas", "onyx", "zain", "saree"];
-  const word = words[Math.floor(Math.random() * words.length)];
-  const bytes = crypto.getRandomValues(new Uint8Array(4));
-  const suffix = [...bytes].map((b) => b.toString(36).padStart(2, "0")).join("").slice(0, 7);
-  return `${word}${suffix}`;
+  const name = AMERICAN_NAMES[Math.floor(Math.random() * AMERICAN_NAMES.length)];
+  const num = 1000 + Math.floor(Math.random() * 9000);
+  return `${name}${num}`;
 }
 
 function normalizeAddress(value) {
@@ -64,6 +202,12 @@ function normalizeAddress(value) {
   return `${local}@${domain}`;
 }
 
+function normalizeUsername(value) {
+  const v = String(value || "").trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9._-]{1,31}$/.test(v) ? v : "";
+}
+
+// ---------- MIME parsing (kept from v1) ----------
 export function decodeEncodedWords(value = "") {
   return String(value).replace(/=\?([^?]+)\?([bq])\?([^?]*)\?=/gi, (_, charset, encoding, text) => {
     try {
@@ -197,19 +341,19 @@ function extractCode(text) {
   return match ? match[1] : "";
 }
 
-async function ensureAddress(env, address) {
-  await env.DB.prepare(
-    "INSERT INTO addresses(address, created_at, last_used_at) VALUES(?1, ?2, ?2) ON CONFLICT(address) DO UPDATE SET last_used_at=excluded.last_used_at"
-  ).bind(address, Date.now()).run();
-}
-
+// ---------- storing incoming mail ----------
 async function storeMessage(env, recipient, sender, raw) {
   const parsed = parseMime(raw);
   const now = Date.now();
-  await ensureAddress(env, recipient);
+  const existing = await env.DB.prepare("SELECT owner_id FROM addresses WHERE address=?1").bind(recipient).first();
+  const ownerId = existing ? existing.owner_id : null;
+  await env.DB.prepare(
+    `INSERT INTO addresses(address, created_at, last_used_at, owner_id) VALUES(?1, ?2, ?2, ?3)
+     ON CONFLICT(address) DO UPDATE SET last_used_at=excluded.last_used_at`
+  ).bind(recipient, now, ownerId).run();
   const result = await env.DB.prepare(
-    `INSERT INTO messages(recipient, sender, subject, body_text, body_html, code, received_at)
-     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+    `INSERT INTO messages(recipient, sender, subject, body_text, body_html, code, received_at, owner_id)
+     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
   ).bind(
     recipient,
     parsed.from || sender || "",
@@ -217,9 +361,11 @@ async function storeMessage(env, recipient, sender, raw) {
     parsed.text,
     parsed.html,
     extractCode(`${parsed.subject}\n${parsed.text}`),
-    now
+    now,
+    ownerId
   ).run();
 
+  // Retention: latest 10 per recipient address.
   await env.DB.prepare(
     `DELETE FROM messages
      WHERE recipient=?1 AND id NOT IN (
@@ -230,135 +376,835 @@ async function storeMessage(env, recipient, sender, raw) {
   return result.meta?.last_row_id;
 }
 
+// ---------- PWA assets ----------
+const ICON_192_B64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAD7klEQVR42u3bMU4cQRhEYW9rJJwQEK5EQuSMG/ggzn0FQiJCruDcB+EGZEQkSHsFMhythJAtDfLsTP9d30uc7k7X66qxlt3ZxfnbFyCU5hGAAAABAAIABAAIABAAIABAAIAAwGBMlT/8/vHWCXbC4fqu5OfeVfktkLCTIk4AoSdDpACCT4RIAQSfCJECCD4RIgUQfGwtQhN+JM/f1RtA8NFTGzThR3IbNOFHsgRN+JEsQRN+JEvQhB/JEjThR7IETfiRLEETfiRL0IQfyRL4k0hE03q0Elgrb034kSyBCQQTyO2P1BbQANAAbn+ktoAGgAZw+yO1BTQANIDbH6ktoAGgAQACmD8InEEaABoAIABAAIAAXoAR8yKsAaABAAIABAAIABAAIABAAIAAAAEAAgAEAAgAlGca4Us8X944yQ24erkngODncnz+lUWYBB/JIpR7Bzj8+CVxziZTgOMD/vr9m7R1xvFMqkkwVX/grw9P0tfBOVSlTAP862bRBv2Fv1ILtMrhf38QROjr5q8iQQkB9r9/RtRxleDPec5zz4wAM3l9eJq190mw7d6fe04E+A8RlrqlsOytX/E/JEr+Fkgb9HXrVw1/WQE+2wYweYYUwCQyeeIFMInc+vECaIN1wz8Sw/1BzNwDIkHm5BleAJPI5IkXwCQyeQigDUweAmgDk4cAXpBNHgIkTyKThwCxk8jkIUBkG7j1CbB4G4x06ws/AYacRCYPASInkclDgNg2cOsTYBMJemgDtz4BIieRyUOA2Elk8hAgtg3c+gSIbAOThwCxL8gmDwFiJ5FbnwCRk8jkIUBsG5g8BBi6Ddz6BDCJPgTdLzgJEDuJTB4CmERufQKkSuDWJ4BJ5NYngDYQ/rWZPIJtJPjb9hd8DRAnwsd/QYBYCUAAgAAAAQACAAQACAAQACAAQACAAAABAAIABAAIABAAGE2Aq5d7p+WsNAAQK4AWcEYaAEgWQAs4myWZKj/o58sbqRP8PAGIIPgEMIvgJRggAEAAgAAAAQACAAQACAAQACAAQACAAAABAAKAAPM5XN95Yuiez+RUA0ADAAQACAAQwIswIl6ANQA0gEcAAphBCJw/GgAaYE3bgJ5ufw0ADbCFdUAPt78GgAbY0j5g6/xpAGgALYDE23/RBiABqoXfBIIJ1KOVwFo5az1/OODU+WoVPiRwqly1Sh8Wwl9GABKgQo5a5Q8P4e9eABKg59y0kb4MhL9bAUiAHnOyO7s4f9viS+4fb500Nr8gW9KXhfB30wDaAD1chF0IQATBJwARBJ8ARBB8ApBB6AlACmEnAHBi/EkkCAAQACAAQACAAAABAAIABACG5A+WYxxxAoN9MQAAAABJRU5ErkJggg==";
+const ICON_512_B64 = "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAANVUlEQVR42u3cPW5U3baG0e1SSXbiwKElEiJn9MANIacLhESEdIGchrgHZI5IkNwFZyZAlixjoFx/a675jpFc6ep+OveUd635rLnrnJPTi/OHBQCIsvIRAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAA+7b2EfDU5fdPPgRo7O7dZx8Cy7Isy8npxfmDj8GABxAIAgDDHkAUCAAMfABBIAAw8AEEgQDA0AcQAwIAQx9ADAgADH0AMSAAMPgBIYAAwNAHxAACwOAHEAIIAIMfQAggAAx+ACGAADD4AYQAAsDgBxACvMLKR2D4AzhPbQDwoALYBggADH4AIdCRVwCGP4Bz1wYADyCAbYANAIY/gPNYAOBhA3Au9+AVgAcMoBWvBGwADH8A5zUCwMME4NzmkVcAHiCA1rwSsAEw/AGc5wgADwuAc10A4CEBcL4LAA8HAM55AeChAMB5LwA8DAA49wWAhwAA578A8McHwBwQAP7oAJgHAsAfGwBzQQD4IwNgPggAf1wAzAkB4I8KgHkhAPwxATA3BIA/IgDmhwAw/AEwRwQAAJAXAG7/AJgnYQFg+ANgroQFgOEPgPkSugEAAIICwO0fAHMmLAAMfwDMm7AAMPwBMHdCNwAAQFAAuP0DYP6EBYDhD4A5FLoBAACCAsDtHwDzyAYAAOgeAG7/AJhLYQFg+ANgPoVuAACAoABw+wfAnLIBAAC6B4DbPwDmlQ0AANA9ANz+AbAFsAEAALoHgNs/ALYANgAAQPcAcPsHwBbABgAAEAAAQLsAsP4HoIOq88wGAABsANQSACTMNRsAALABAAAEwADW/wB0VG2+2QAAgA0AACAAjsz6H4DOKs05GwAAsAEAAATAEVn/A5CgyryzAQAAGwAAQAAAAALgULz/ByBJhblnAwAANgAAgAAAAATAIXj/D0Ci0fPPBgAAbAAAAAEAAAgAAEAA7MwPAAFINnIO2gAAgA0AACAAAAABAAAIAABAAAAAAgAAEADP+e8AAIBx89AGAABsAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAAEAAAgAAAAHa39hHw3I83H30I0Mzbn198CAgADHxI/54LAgSAAwEI/v4LAQGAwQ8IAQQABj8gBOjMfwrA8AdwVggAfKEBZ4YzQwDgiww4OxAAzOHu/VdfYEAEIAASh//j/wTYNQKcJwKAyZxdXy1n11c+CGCnc8SlQgAwye3/b19ggF0uECJAADDR8LcNALa99SMAmHz4+2ID2976dzlvEACoe6DRuSACBACT3f5fW/qA4S8CBACNhr9tALCPi4AIEACEHwJAxq1fBAgAmtz+bQPA8EcAED78HQyQMfgP8R23BRAATD78D31IAH1v/SJAAODAAAJu/SJAANDs9m8bACJ+W5ffPvjQBQDdvlwiAAz/f51Nhr8AoPEXTQTAHIP/2MMfAUDANsArAXDrX5Zlub+5NfwFACMj4P7m1jYADP6jD38EAAWMjAAhADm3fsNfACACbAMgbPjf39wa/gKAyhHglQBkDH4rfwQAZb6sXglAv9g2/Pta+wh6R8CIgXx2feXQAIMfGwBsAwDDHwFATASMOLjA8N/trDD8BQANI8APBGGuwe+HfggApv+SeyUAdaPZ8BcA2AbYBkDQ8LfyFwDYBtgGQIHBb+WPACDiEBAB4NaPAGBwBHglAG79CABsA1ofgpB26zf8EQDYBkDY8LfyRwBgGwAFBr+VPwIAEWAbgFu/Wz8CgLoR4JUAuPUjALANaH14wswRa/gjALANgKDhb+WPAMA2AAoMfit/BAAiwDYAt37Dn5LWPgJ2PXxGDOSz6yuHHwY/2ACQuA3wSgDDHwQABSLADwQx/Ht+xxAAYBsAix/6IQCg3GElAuj2jBn+CACmiwCvBDD85/wOIQBg2tuLVwLM/DwZ/AgAbANsA3DrBwGAbYBtAG79IAAQAbYBtHhWDH8EADER4JUAhr+VPwIA24CjH/BCgNHPhcGPAMA2wDYAt34QANgGiADc+kEAIALaDQHybv2GPwIANjgkbQPo9Le28kcAgG0ABQa/lT8IAGwDbAPc+g1/BADYBogAt/65wxUEACJg0uGBWz8IACh0sxIBhr9bPwIAbAMoPvj90A8EALYBtgFu/YY/CABsA0SA4T93gIIAgAIRIARqDH4rfxAABEeAbYBbv1s/CABsA2wD3Prd+kEAIAJsA9z6DX8QAEREgFcChv+szxAIAJj09uaVwNyfp8GPAADbANsAt34QAGAbYBvg1g8CAESAbUCLz8rwRwBASAR4JWD4j34WQABA2DbAK4Ean4vBjwAA2wDbgKBbv+EPv619BPB7IIwYyI//mqkDyeAHGwAoEQEpg9DwBwQAPBsSXgn0+vfqh34gAKD8bbH7DwT90A8EANgGhG0DrPxBAIBtQNg2wMofBACIgKBtgJU/CABoEQFeCbj1gwAA24DWt2m3fhAAgG1Ayf/fDH8QAGAbEDT8rfxBAEBsBFTZBlj5gwCA6AhIfCXg1g8CAFhyXgm49YMAAMK2AX7oBwIACNsGWPmDAACK3173Oayt/EEAABPdZPcxtK38oae1jwCON9hG/GL/8V/ztYPV4AcbACBsG2D4gwAAGg28Td7l+6EfCACg6a33pSHvh34gAICAG/DTYW/lD3n8CBCKhMDIHwga/GADAARuAwx/EACAQSlsQAAAIsC/DxAAgJuz4Q8CADBIu4ULCADAUHXrBwEAGLBu/SAAABHg1g8CAEi8cRv+IACAoAFs5Q8CAJh4G7DNP2fwgwAAGmwDXvPPGf4gAIDJI+Dp/+3//jkrfxAAwAQRsMlAd+sHAQAEbQM2/d+79YMAABpvA16KAIMfBADQaBuwyWA3/EEAAA0jAEAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAACAAAQAACAAAAABAClvP35xYcAOHsQAACAAAAABAAAIACa8C4OcOYgAAAAAaDIAZw1CAAAQAAocwBnjAAAAAQACh3A2SIA8EUFnCkIAHxhAWcJAgBfXMAZggDAFxhwdiAA8EUGnBkIAHyhAWcFY619BHlf7B9vPvowAINfACAEAIMfAYAQAAx+BAB5B4EgAAMfAYCDAoCG/KcAAEAAAAACAAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAAACAAAQAACAAAAABAAAIAAAAAEAAAgAAEAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAYKYAuHv32acPQLxR89AGAABsAAAAAQAACAAAQAAAAAIAABAAAIAAeIn/LgAAko2cgzYAAGADAAAIAABAAAAAAmAv/BAQgESj558NAADYAAAAAgAAEACH4ncAACSpMPdsAADABgAAEAAAgAA4JL8DACBBlXlnAwAANgAAgAA4Mq8BAOis0pyzAQAAGwAAQAAM4DUAAB1Vm282AABgAwAACIBBvAYAoJOKc80GAABsANQSACTMMxsAALABAAAEwGBeAwAws8pzzAYAAGwA1BMAJMwvGwAAsAFQUQCQMLdsAADABkBNAUDCvLIBAAAbAFUFAAlzygYAAGwA1BUAJMynlQ8ZAPLmklcAABBo2gCwBQDAPLIBAABSAsAWAABzKHQDIAIAMH8CAwAACA0AWwAAzJ3QDYAIAMC8CQwAEQCAORMaAABAaADYAgBgvoRuAEQAAOZKYACIAADMk9AAAABCA8AWAABzJHQDIAIAMD8CA0AEAGBuhAaACADAvAgNABEAgDkRGgAiAADzITQARAAA5kLwfw+ACAAgeR6s/NEBMAcEgD8+AM5/AeAhAMC5LwA8DAA47wWAhwIA57wA8HAA4HwXAB4SAJzrAsDDAoDzvIyT04vzBx/Dv11+/+RDADD4bQA8RAA4twWAhwkA5/VkvALYglcCAAa/DYCHDADnsgDwsAHgPK7PK4A98EoAwOC3AfAQAuDctQGwDQDA4BcAQgAAg78ArwA8rADOUxsAbAMADH4BgBAAMPgFAEIAwOAXAAgBAINfACAEAAx+AYAYADD0BQBCADD4EQCIAcDQRwAgBgBDHwGAGAAMfQQAggAw8BEACALAwEcAIAoAwx4BgEAADHgEAADwp5WPAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAgAAAAAQAACAAAQAAAAAIAABAAAIAAAAAEAAAIAABAAAAAAgAAEAAAgAAAAAQAACAAAAABAAAIAABAAAAAB/YLedeg4DjVT3IAAAAASUVORK5CYII=";
+
+const MANIFEST = {
+  name: "بريد outlooka.shop المؤقت",
+  short_name: "بريد outlooka",
+  description: "صندوق بريد مؤقت خاص بعناوين outlooka.shop",
+  lang: "ar",
+  dir: "rtl",
+  start_url: "/",
+  scope: "/",
+  display: "standalone",
+  background_color: "#07110d",
+  theme_color: "#07110d",
+  icons: [
+    { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+    { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+    { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
+  ],
+};
+
+const SERVICE_WORKER = `
+const CACHE = "outlooka-mail-v2";
+const SHELL = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
+self.addEventListener("install", (e) => {
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+});
+self.addEventListener("activate", (e) => {
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener("fetch", (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== "GET" || url.pathname.startsWith("/api/")) return; // API: network only
+  if (e.request.mode === "navigate") {
+    e.respondWith(fetch(e.request).then((r) => {
+      const copy = r.clone();
+      caches.open(CACHE).then((c) => c.put("/", copy));
+      return r;
+    }).catch(() => caches.match("/")));
+    return;
+  }
+  e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request)));
+});
+`;
+
+// ---------- UI (single page, Arabic RTL, no external assets) ----------
 const UI = `<!doctype html>
-<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>بريد outlooka.shop المؤقت</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#07110d">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="بريد outlooka">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="icon" type="image/png" href="/icon-192.png">
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#07110d;color:#eafff3}
-.wrap{max-width:980px;margin:auto;padding:22px 14px 50px}.card{background:#0c1d15;border:1px solid #1b4a34;border-radius:20px;padding:18px;margin:14px 0}
-h1{margin:8px 0 4px;font-size:34px}.muted{color:#9fc7b2}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-input,button,select{font:inherit;border-radius:13px;padding:12px 14px;border:1px solid #27634a}input,select{background:#06110c;color:#eafff3;min-width:0}
-button{background:#20e38a;color:#032114;border:0;font-weight:700;cursor:pointer}button.secondary{background:#123626;color:#d8ffea;border:1px solid #27634a}
-.address{direction:ltr;text-align:left;font-size:21px;font-weight:800;word-break:break-all;background:#06110c;border:1px dashed #20e38a;border-radius:14px;padding:15px;margin:12px 0}
-.msg{border-top:1px solid #1b4a34;padding:14px 2px;cursor:pointer}.msg:hover{background:#0a1811}.subject{font-weight:800;font-size:17px}
-.meta{color:#9fc7b2;font-size:14px;line-height:1.7;word-break:break-word}.pill{display:inline-block;background:#123626;border:1px solid #27634a;border-radius:999px;padding:2px 9px;margin:2px}
-.code{direction:ltr;font-size:28px;letter-spacing:4px;font-weight:900;color:#20e38a}.hidden{display:none!important}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:#07110d;color:#eafff3}
+a{color:#20e38a}.muted{color:#9fc7b2}.hidden{display:none!important}
+input,button,select{font:inherit;border-radius:12px;padding:11px 14px;border:1px solid #27634a}
+input,select{background:#06110c;color:#eafff3;min-width:0}
+button{background:#20e38a;color:#032114;border:0;font-weight:700;cursor:pointer}
+button.secondary{background:#123626;color:#d8ffea;border:1px solid #27634a}
+button.danger{background:#3a1414;color:#ffb4b4;border:1px solid #7a2b2b}
+button.small{padding:6px 10px;font-size:13px;border-radius:9px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.card{background:#0c1d15;border:1px solid #1b4a34;border-radius:18px;padding:18px;margin:14px 0}
+.loginWrap{max-width:420px;margin:8vh auto;padding:16px}
+.loginWrap h1{font-size:30px;margin:6px 0}.loginWrap input{width:100%;margin:6px 0}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:230px;flex:0 0 230px;background:#0a1a12;border-inline-end:1px solid #1b4a34;padding:20px 14px;display:flex;flex-direction:column;gap:6px;position:sticky;top:0;height:100vh}
+.brand{font-size:22px;font-weight:900;margin-bottom:2px}.brandSub{color:#9fc7b2;font-size:13px;margin-bottom:18px}
+.navBtn{background:transparent;color:#d8ffea;border:0;text-align:right;padding:12px 14px;border-radius:12px;font-weight:600;width:100%}
+.navBtn.active{background:#123626;color:#20e38a}
+.sideFoot{margin-top:auto;color:#9fc7b2;font-size:14px;line-height:1.9}
+.main{flex:1;min-width:0;padding:22px 18px 60px;max-width:1100px;margin:auto;width:100%}
+.main h1{margin:4px 0 14px;font-size:28px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.stat{background:#0c1d15;border:1px solid #1b4a34;border-radius:16px;padding:16px}
+.stat .num{font-size:32px;font-weight:900;color:#20e38a}.stat .lbl{color:#9fc7b2;margin-top:4px}
+.address{direction:ltr;text-align:left;font-size:20px;font-weight:800;word-break:break-all;background:#06110c;border:1px dashed #20e38a;border-radius:14px;padding:14px;margin:12px 0}
+.msg{border-top:1px solid #1b4a34;padding:13px 2px;cursor:pointer}.msg:hover{background:#0a1811}
+.subject{font-weight:800;font-size:16px}.meta{color:#9fc7b2;font-size:13.5px;line-height:1.8;word-break:break-word}
+.pill{display:inline-block;background:#123626;border:1px solid #27634a;border-radius:999px;padding:1px 9px;margin:2px;font-size:13px}
+.code{direction:ltr;font-size:30px;letter-spacing:5px;font-weight:900;color:#20e38a;margin:8px 0}
+.groupHead{margin:20px 0 4px;font-size:17px;color:#20e38a}
 pre{white-space:pre-wrap;word-break:break-word;line-height:1.8;background:#06110c;border-radius:14px;padding:14px;max-height:55vh;overflow:auto}
-@media(max-width:640px){h1{font-size:27px}.row>*{flex:1}.address{font-size:18px}}
-</style></head><body><main class="wrap">
-<div class="muted">⚡ بريدك المؤقت الخاص</div><h1>outlooka.shop</h1>
-<div class="muted">ولّد عنوانًا، واستقبل الرسائل هنا. آخر 10 رسائل فقط لكل عنوان.</div>
+table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px solid #1b4a34;text-align:right;vertical-align:middle}
+.ltr{direction:ltr;text-align:left;unicode-bidi:embed}
+.toast{position:fixed;bottom:18px;inset-inline:0;margin:auto;width:fit-content;max-width:92vw;background:#123626;color:#eafff3;border:1px solid #20e38a;border-radius:12px;padding:11px 18px;z-index:50}
+@media(max-width:760px){
+ .layout{flex-direction:column}
+ .sidebar{width:100%;flex:none;height:auto;position:static;flex-direction:row;flex-wrap:wrap;align-items:center;padding:12px}
+ .brandSub{display:none}.brand{margin:0 6px 0 0;font-size:18px}
+ .navBtn{width:auto;padding:9px 11px}.sideFoot{margin:0}
+ .main{padding:14px 12px 50px}.address{font-size:17px}
+ td,th{font-size:14px}
+}
+</style></head><body>
 
-<section id="login" class="card hidden"><h2>تسجيل الدخول</h2><p class="muted">الصفحة خاصة بيك عشان أكواد التحقق ما تظهرش لحد غيرك.</p>
-<div class="row"><input id="password" type="password" placeholder="كلمة السر" autocomplete="current-password"><button onclick="login()">دخول</button></div><p id="loginError" class="muted"></p></section>
+<section id="loginView" class="loginWrap hidden">
+  <div class="muted">⚡ بريدك المؤقت الخاص</div>
+  <h1>outlooka.shop</h1>
+  <div class="card">
+    <h2 style="margin-top:0">تسجيل الدخول</h2>
+    <input id="loginUser" placeholder="اسم المستخدم" autocomplete="username" dir="ltr" style="text-align:left">
+    <input id="loginPass" type="password" placeholder="كلمة السر" autocomplete="current-password">
+    <button style="width:100%;margin-top:8px" onclick="doLogin()">دخول</button>
+    <p id="loginError" class="muted"></p>
+  </div>
+  <div class="card" id="installCardLogin"></div>
+</section>
 
-<section id="app" class="hidden">
-<div class="card"><h2>عنوان جديد</h2><div id="current" class="address">—</div>
-<div class="row"><button onclick="generate()">🎲 توليد تلقائي</button><button class="secondary" onclick="copyCurrent()">نسخ العنوان</button></div>
-<div class="row" style="margin-top:12px"><input id="custom" placeholder="اسم من عندك، مثال: shop2026" dir="ltr"><button class="secondary" onclick="customAddress()">إنشاء بالاسم ده</button></div></div>
+<div id="appView" class="layout hidden">
+  <aside class="sidebar">
+    <div><div class="brand">⚡ outlooka</div><div class="brandSub">بريد مؤقت خاص</div></div>
+    <button class="navBtn" data-view="dashboard" onclick="showView('dashboard')">📊 لوحة التحكم</button>
+    <button class="navBtn" data-view="inbox" onclick="showView('inbox')">📥 صندوق البريد</button>
+    <button class="navBtn" data-view="addresses" onclick="showView('addresses')">✉️ عناويني</button>
+    <button class="navBtn hidden" id="usersNav" data-view="users" onclick="showView('users')">👥 المستخدمون</button>
+    <button class="navBtn" data-view="settings" onclick="showView('settings')">⚙️ الإعدادات</button>
+    <div class="sideFoot">
+      <div id="whoami"></div>
+      <button class="secondary small" onclick="doLogout()">تسجيل خروج</button>
+    </div>
+  </aside>
 
-<div class="card"><h2>فتح عنوان قديم</h2><div class="row"><input id="lookup" placeholder="اكتب العنوان أو الاسم فقط" dir="ltr" style="flex:2"><button onclick="lookupAddress()">عرض رسائله</button><button class="secondary" onclick="showAll()">كل الرسائل</button></div>
-<p class="muted" id="filterLabel"></p><div id="addresses" class="row"></div></div>
+  <main class="main">
+    <section id="view-dashboard" class="view">
+      <h1>لوحة التحكم</h1>
+      <div class="stats" id="stats"></div>
+      <div class="card" id="installCard"></div>
+      <div class="card"><h2 style="margin-top:0">أحدث الرسائل</h2><div id="recent"></div></div>
+    </section>
 
-<div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">الرسائل</h2><button class="secondary" onclick="loadMessages()">تحديث الآن</button></div>
-<p class="muted" id="status">بيتحدث تلقائيًا كل 10 ثوانٍ.</p><div id="messages"></div></div>
+    <section id="view-inbox" class="view hidden">
+      <h1>صندوق البريد</h1>
+      <div class="card">
+        <div class="row">
+          <input id="searchQ" placeholder="بحث في العنوان أو المرسل أو النص…" style="flex:2" oninput="debouncedInbox()">
+          <select id="addrFilter" onchange="loadInbox()"><option value="">كل العناوين</option></select>
+          <select id="userFilter" class="hidden" onchange="loadInbox()"><option value="">كل المستخدمين</option></select>
+          <button class="secondary" onclick="loadInbox()">تحديث</button>
+        </div>
+        <p class="muted" id="inboxStatus">بيتحدث تلقائيًا كل 10 ثوانٍ. آخر 10 رسائل فقط لكل عنوان.</p>
+        <div id="messages"></div>
+      </div>
+      <div id="detail" class="card hidden"></div>
+    </section>
 
-<div id="detail" class="card hidden"></div>
-<div class="row"><button class="secondary" onclick="logout()">تسجيل خروج</button></div>
-</section></main>
+    <section id="view-addresses" class="view hidden">
+      <h1>عناويني</h1>
+      <div class="card">
+        <h2 style="margin-top:0">عنوان جديد</h2>
+        <div id="currentAddr" class="address">—</div>
+        <div class="row">
+          <button onclick="generateAddr()">🎲 توليد تلقائي (اسم أمريكي + رقم)</button>
+          <button class="secondary" onclick="copyText(currentAddr)">نسخ العنوان</button>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <input id="customName" placeholder="اسم من عندك، مثال: shop2026" dir="ltr" style="text-align:left;flex:1">
+          <button class="secondary" onclick="customAddr()">إنشاء بالاسم ده</button>
+        </div>
+        <p class="muted" id="quotaLabel"></p>
+      </div>
+      <div class="card"><h2 style="margin-top:0">كل العناوين</h2><div id="addrList"></div></div>
+    </section>
+
+    <section id="view-users" class="view hidden">
+      <h1>المستخدمون</h1>
+      <div class="card">
+        <h2 style="margin-top:0">إضافة مستخدم</h2>
+        <div class="row">
+          <input id="newUsername" placeholder="اسم المستخدم" dir="ltr" style="text-align:left">
+          <input id="newPassword" type="password" placeholder="كلمة السر" autocomplete="new-password">
+          <input id="newQuota" type="number" min="1" max="10000" value="50" style="width:110px" title="الحد الأقصى للعناوين">
+          <button onclick="createUser()">إضافة</button>
+        </div>
+        <p class="muted">الرقم هو الحد الأقصى لعناوين المستخدم. كل مستخدم يشوف بريده بس، والأدمن يشوف الكل مصنفًا.</p>
+      </div>
+      <div class="card"><div id="usersList"></div></div>
+    </section>
+
+    <section id="view-settings" class="view hidden">
+      <h1>الإعدادات</h1>
+      <div class="card">
+        <h2 style="margin-top:0">تغيير كلمة السر</h2>
+        <div class="row">
+          <input id="curPass" type="password" placeholder="كلمة السر الحالية" autocomplete="current-password">
+          <input id="newPass" type="password" placeholder="كلمة السر الجديدة" autocomplete="new-password">
+          <button onclick="changePassword()">حفظ</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2 style="margin-top:0">البريد</h2>
+        <p class="muted">الاحتفاظ بآخر <b>10</b> رسائل لكل عنوان، والأقدم يتمسح تلقائيًا.</p>
+        <div id="forwardRow" class="row hidden">
+          <span>إرسال نسخة من كل رسالة إلى Gmail:</span>
+          <button id="forwardBtn" class="secondary" onclick="toggleForward()">…</button>
+        </div>
+      </div>
+      <div class="card" id="installCardSettings"></div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
 <script>
-let current="", filter="", timer=null;
-const $=id=>document.getElementById(id);
-const esc=s=>String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-async function api(path,options={}){const r=await fetch(path,{headers:{"content-type":"application/json"},...options});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||"حصل خطأ");return d}
-async function boot(){try{await api("/api/me");showApp()}catch{$("login").classList.remove("hidden")}}
-function showApp(){$("login").classList.add("hidden");$("app").classList.remove("hidden");generate(false);loadAddresses();loadMessages();clearInterval(timer);timer=setInterval(()=>{loadMessages(true);loadAddresses()},10000)}
-async function login(){try{await api("/api/login",{method:"POST",body:JSON.stringify({password:$("password").value})});showApp()}catch(e){$("loginError").textContent=e.message}}
-async function logout(){await api("/api/logout",{method:"POST",body:"{}"});location.reload()}
-async function generate(save=true){const d=await api("/api/generate",{method:"POST",body:"{}"});current=d.address;$("current").textContent=current;filter=current;updateFilter();loadMessages();loadAddresses()}
-async function customAddress(){const name=$("custom").value.trim();if(!name)return;const d=await api("/api/address",{method:"POST",body:JSON.stringify({address:name})});current=d.address;$("current").textContent=current;filter=current;updateFilter();loadMessages();loadAddresses()}
-async function copyCurrent(){if(current)await navigator.clipboard.writeText(current);$("status").textContent="اتنسخ العنوان ✅"}
-function normalize(v){v=v.trim().toLowerCase();return v.includes("@")?v:v+"@outlooka.shop"}
-async function lookupAddress(){const v=$("lookup").value.trim();if(!v)return;filter=normalize(v);current=filter;$("current").textContent=current;await api("/api/address",{method:"POST",body:JSON.stringify({address:filter})});updateFilter();loadMessages();loadAddresses()}
-function showAll(){filter="";updateFilter();loadMessages()}
-function updateFilter(){$("filterLabel").textContent=filter?("المعروض الآن: رسائل "+filter):"المعروض الآن: كل الرسائل الواصلة"}
-async function loadAddresses(){try{const d=await api("/api/addresses");$("addresses").innerHTML=d.addresses.map(a=>'<button class="secondary" dir="ltr" onclick="pickAddress(\\''+esc(a.address)+'\\')">'+esc(a.address)+' ('+a.count+')</button>').join("")}catch{}}
-function pickAddress(a){filter=a;current=a;$("current").textContent=a;updateFilter();loadMessages()}
-async function loadMessages(quiet=false){try{const q=filter?"?address="+encodeURIComponent(filter):"";const d=await api("/api/messages"+q);
-$("messages").innerHTML=d.messages.length?d.messages.map(m=>'<article class="msg" onclick="openMessage('+m.id+')"><div class="subject">'+esc(m.subject)+'</div><div class="meta">من: '+esc(m.sender)+'<br>وصلت إلى: <span dir="ltr">'+esc(m.recipient)+'</span><br>'+new Date(m.received_at).toLocaleString("ar-EG")+(m.code?' <span class="pill">كود: <b dir="ltr">'+esc(m.code)+'</b></span>':"")+'</div><div class="muted">'+esc(m.preview)+'</div></article>').join(""):'<p class="muted">لسه مفيش رسائل هنا. ابعت رسالة للعنوان وهتظهر تلقائيًا.</p>';
-if(!quiet)$("status").textContent="آخر تحديث: "+new Date().toLocaleTimeString("ar-EG")}catch(e){if(!quiet)$("status").textContent=e.message}}
-async function openMessage(id){const d=await api("/api/messages/"+id);const m=d.message;$("detail").classList.remove("hidden");
-$("detail").innerHTML='<h2>'+esc(m.subject)+'</h2><div class="meta">من: '+esc(m.sender)+'<br>إلى: <span dir="ltr">'+esc(m.recipient)+'</span><br>'+new Date(m.received_at).toLocaleString("ar-EG")+'</div>'+(m.code?'<p>كود التحقق</p><div class="code">'+esc(m.code)+'</div><button onclick="navigator.clipboard.writeText(\\''+esc(m.code)+'\\')">نسخ الكود</button>':"")+'<pre>'+esc(m.body_text||"(لا يوجد نص)")+'</pre><button class="secondary" onclick="deleteMessage('+m.id+')">حذف الرسالة</button>';
-$("detail").scrollIntoView({behavior:"smooth"})}
-async function deleteMessage(id){await api("/api/messages/"+id,{method:"DELETE"});$("detail").classList.add("hidden");loadMessages();loadAddresses()}
+var me=null, currentAddr="", usersCache=[], forwardEnabled=true, deferredInstall=null, searchTimer=null;
+var $=function(id){return document.getElementById(id)};
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+function toast(t){var el=$("toast");el.textContent=t;el.classList.remove("hidden");setTimeout(function(){el.classList.add("hidden")},2600)}
+async function api(path,options){
+  options=options||{};
+  var r=await fetch(path,Object.assign({headers:{"content-type":"application/json"}},options));
+  var d=await r.json().catch(function(){return {}});
+  if(!r.ok)throw new Error(d.error||"حصل خطأ");
+  return d;
+}
+function fmtDate(ts){return new Date(ts).toLocaleString("ar-EG")}
+function msgHtml(m,showOwner){
+  return '<article class="msg" onclick="openMessage('+m.id+')"><div class="subject">'+esc(m.subject)+'</div>'
+    +'<div class="meta">من: '+esc(m.sender)+'<br>وصلت إلى: <span class="ltr">'+esc(m.recipient)+'</span>'
+    +(showOwner?' <span class="pill">'+esc(m.owner_username||"غير مصنفة")+'</span>':"")
+    +'<br>'+fmtDate(m.received_at)
+    +(m.code?' <span class="pill">كود: <b class="ltr">'+esc(m.code)+'</b></span>':"")
+    +'</div><div class="muted">'+esc(m.preview||"")+'</div></article>';
+}
+
+async function boot(){
+  renderInstall();
+  try{
+    var d=await api("/api/me"); me=d.user; enterApp();
+  }catch(e){
+    $("loginView").classList.remove("hidden");
+  }
+}
+function enterApp(){
+  $("loginView").classList.add("hidden");
+  $("appView").classList.remove("hidden");
+  $("whoami").textContent="👤 "+me.username+(me.role==="admin"?" (أدمن)":"");
+  if(me.role==="admin"){$("usersNav").classList.remove("hidden");$("userFilter").classList.remove("hidden");$("forwardRow").classList.remove("hidden")}
+  renderInstall();
+  showView("dashboard");
+  setInterval(function(){
+    if(!$("view-inbox").classList.contains("hidden"))loadInbox(true);
+  },10000);
+}
+async function doLogin(){
+  try{
+    var d=await api("/api/login",{method:"POST",body:JSON.stringify({username:$("loginUser").value.trim(),password:$("loginPass").value})});
+    me=d.user; enterApp();
+  }catch(e){$("loginError").textContent=e.message}
+}
+async function doLogout(){try{await api("/api/logout",{method:"POST",body:"{}"})}catch(e){} location.reload()}
+
+function showView(name){
+  var views=document.querySelectorAll(".view");
+  for(var i=0;i<views.length;i++)views[i].classList.add("hidden");
+  $("view-"+name).classList.remove("hidden");
+  var btns=document.querySelectorAll(".navBtn");
+  for(var j=0;j<btns.length;j++)btns[j].classList.toggle("active",btns[j].getAttribute("data-view")===name);
+  if(name==="dashboard")loadDashboard();
+  if(name==="inbox"){loadAddrFilter();if(me.role==="admin")loadUserFilter();loadInbox()}
+  if(name==="addresses")loadAddresses();
+  if(name==="users")loadUsers();
+  if(name==="settings")loadSettings();
+}
+
+async function loadDashboard(){
+  try{
+    var d=await api("/api/dashboard"), s=d.stats, cards=[];
+    cards.push(["عناويني",s.my_addresses],["رسائلي",s.my_messages],["رسائل اليوم",s.messages_today]);
+    if(me.role==="admin")cards.push(["المستخدمون",s.total_users],["كل العناوين",s.total_addresses],["كل الرسائل",s.total_messages]);
+    $("stats").innerHTML=cards.map(function(c){return '<div class="stat"><div class="num">'+c[1]+'</div><div class="lbl">'+c[0]+'</div></div>'}).join("");
+    $("recent").innerHTML=d.recent.length?d.recent.map(function(m){return msgHtml(m,me.role==="admin")}).join(""):'<p class="muted">لسه مفيش رسائل.</p>';
+  }catch(e){toast(e.message)}
+}
+
+function debouncedInbox(){clearTimeout(searchTimer);searchTimer=setTimeout(function(){loadInbox()},350)}
+async function loadAddrFilter(){
+  try{
+    var d=await api("/api/addresses"), sel=$("addrFilter"), cur=sel.value;
+    sel.innerHTML='<option value="">كل العناوين</option>'+d.addresses.map(function(a){
+      return '<option value="'+esc(a.address)+'">'+esc(a.address)+(me.role==="admin"?" — "+esc(a.owner_username||"غير مصنفة"):"")+'</option>';
+    }).join("");
+    sel.value=cur;
+  }catch(e){}
+}
+async function loadUserFilter(){
+  try{
+    var d=await api("/api/users"); usersCache=d.users;
+    var sel=$("userFilter"), cur=sel.value;
+    sel.innerHTML='<option value="">كل المستخدمين</option><option value="unassigned">غير مصنفة</option>'
+      +d.users.map(function(u){return '<option value="'+u.id+'">'+esc(u.username)+'</option>'}).join("");
+    sel.value=cur;
+  }catch(e){}
+}
+async function loadInbox(quiet){
+  try{
+    var q=[];
+    if($("searchQ").value.trim())q.push("q="+encodeURIComponent($("searchQ").value.trim()));
+    if($("addrFilter").value)q.push("address="+encodeURIComponent($("addrFilter").value));
+    if(me.role==="admin"&&$("userFilter").value)q.push("user_id="+encodeURIComponent($("userFilter").value));
+    var d=await api("/api/messages"+(q.length?"?"+q.join("&"):""));
+    if(!d.messages.length){$("messages").innerHTML='<p class="muted">مفيش رسائل مطابقة. ولّد عنوانًا من «عناويني» وابعت له رسالة وهتظهر هنا.</p>';return}
+    if(me.role==="admin"&&!$("userFilter").value){
+      var groups={}, order=[];
+      d.messages.forEach(function(m){
+        var k=m.owner_username||"غير مصنفة";
+        if(!groups[k]){groups[k]=[];order.push(k)}
+        groups[k].push(m);
+      });
+      $("messages").innerHTML=order.map(function(k){
+        return '<h3 class="groupHead">👤 '+esc(k)+' ('+groups[k].length+')</h3>'
+          +groups[k].map(function(m){return msgHtml(m,false)}).join("");
+      }).join("");
+    }else{
+      $("messages").innerHTML=d.messages.map(function(m){return msgHtml(m,me.role==="admin")}).join("");
+    }
+    if(!quiet)$("inboxStatus").textContent="آخر تحديث: "+new Date().toLocaleTimeString("ar-EG")+" — بيتحدث تلقائيًا كل 10 ثوانٍ.";
+  }catch(e){if(!quiet)toast(e.message)}
+}
+async function openMessage(id){
+  try{
+    var d=await api("/api/messages/"+id), m=d.message;
+    showViewKeep("inbox");
+    $("detail").classList.remove("hidden");
+    $("detail").innerHTML='<h2 style="margin-top:0">'+esc(m.subject)+'</h2>'
+      +'<div class="meta">من: '+esc(m.sender)+'<br>إلى: <span class="ltr">'+esc(m.recipient)+'</span>'
+      +(me.role==="admin"?' <span class="pill">'+esc(m.owner_username||"غير مصنفة")+'</span>':"")
+      +'<br>'+fmtDate(m.received_at)+'</div>'
+      +(m.code?'<p style="margin-bottom:0">كود التحقق</p><div class="code">'+esc(m.code)+'</div><button onclick="copyText(\\''+esc(m.code)+'\\')">نسخ الكود</button>':"")
+      +'<pre>'+esc(m.body_text||"(لا يوجد نص)")+'</pre>'
+      +'<button class="danger" onclick="deleteMessage('+m.id+')">حذف الرسالة</button>';
+    $("detail").scrollIntoView({behavior:"smooth"});
+  }catch(e){toast(e.message)}
+}
+function showViewKeep(name){
+  if($("view-"+name).classList.contains("hidden"))showView(name);
+}
+async function deleteMessage(id){
+  try{await api("/api/messages/"+id,{method:"DELETE"});$("detail").classList.add("hidden");loadInbox();toast("اتحذفت الرسالة")}
+  catch(e){toast(e.message)}
+}
+
+async function copyText(t){
+  if(!t)return;
+  try{await navigator.clipboard.writeText(t);toast("اتنسخ ✅")}catch(e){toast(t)}
+}
+async function generateAddr(){
+  try{
+    var d=await api("/api/addresses/generate",{method:"POST",body:"{}"});
+    currentAddr=d.address;$("currentAddr").textContent=currentAddr;loadAddresses();toast("اتولد عنوان جديد");
+  }catch(e){toast(e.message)}
+}
+async function customAddr(){
+  var name=$("customName").value.trim(); if(!name)return;
+  try{
+    var d=await api("/api/addresses",{method:"POST",body:JSON.stringify({address:name})});
+    currentAddr=d.address;$("currentAddr").textContent=currentAddr;loadAddresses();toast("اتعمل العنوان");
+  }catch(e){toast(e.message)}
+}
+async function loadAddresses(){
+  try{
+    var d=await api("/api/addresses");
+    var mine=d.addresses.filter(function(a){return a.owner_id===me.id}).length;
+    $("quotaLabel").textContent=me.role==="admin"?"الأدمن بلا حد أقصى للعناوين.":("عناوينك: "+mine+" من "+me.quota);
+    if(!d.addresses.length){$("addrList").innerHTML='<p class="muted">لسه مفيش عناوين. ولّد واحدًا من فوق.</p>';return}
+    $("addrList").innerHTML='<table><tr><th>العنوان</th>'+(me.role==="admin"?"<th>صاحبه</th>":"")+'<th>الرسائل</th><th></th></tr>'
+      +d.addresses.map(function(a){
+        return '<tr><td class="ltr">'+esc(a.address)+'</td>'
+          +(me.role==="admin"?"<td>"+esc(a.owner_username||"غير مصنفة")+"</td>":"")
+          +'<td>'+a.count+'</td><td><div class="row">'
+          +'<button class="secondary small" onclick="copyText(\\''+esc(a.address)+'\\')">نسخ</button>'
+          +'<button class="secondary small" onclick="openAddrInbox(\\''+esc(a.address)+'\\')">الرسائل</button>'
+          +'<button class="danger small" onclick="deleteAddr(\\''+esc(a.address)+'\\')">حذف</button>'
+          +'</div></td></tr>';
+      }).join("")+'</table>';
+  }catch(e){toast(e.message)}
+}
+function openAddrInbox(addr){
+  showView("inbox");
+  setTimeout(function(){$("addrFilter").value=addr;loadInbox()},300);
+}
+async function deleteAddr(addr){
+  if(!confirm("حذف العنوان ورسائله؟ "+addr))return;
+  try{await api("/api/addresses/"+encodeURIComponent(addr),{method:"DELETE"});loadAddresses();toast("اتحذف العنوان")}
+  catch(e){toast(e.message)}
+}
+
+async function loadUsers(){
+  try{
+    var d=await api("/api/users"); usersCache=d.users;
+    $("usersList").innerHTML='<table><tr><th>المستخدم</th><th>الدور</th><th>العناوين</th><th>الرسائل</th><th>الحالة</th><th></th></tr>'
+      +d.users.map(function(u){
+        return '<tr><td class="ltr">'+esc(u.username)+'</td><td>'+(u.role==="admin"?"أدمن":"مستخدم")+'</td>'
+          +'<td>'+u.address_count+(u.role==="admin"?"":" / "+u.quota)+'</td><td>'+u.message_count+'</td>'
+          +'<td>'+(u.disabled?"معطّل":"شغال")+'</td><td><div class="row">'
+          +(u.role!=="admin"
+            ?'<button class="secondary small" onclick="toggleUser('+u.id+','+(u.disabled?0:1)+')">'+(u.disabled?"تفعيل":"تعطيل")+'</button>'
+             +'<button class="secondary small" onclick="resetPw('+u.id+',\\''+esc(u.username)+'\\')">كلمة سر جديدة</button>'
+             +'<button class="secondary small" onclick="setQuota('+u.id+','+u.quota+')">الحد الأقصى</button>'
+             +'<button class="danger small" onclick="deleteUser('+u.id+',\\''+esc(u.username)+'\\')">حذف</button>'
+            :"")
+          +'</div></td></tr>';
+      }).join("")+'</table>';
+  }catch(e){toast(e.message)}
+}
+async function createUser(){
+  try{
+    await api("/api/users",{method:"POST",body:JSON.stringify({
+      username:$("newUsername").value.trim(),
+      password:$("newPassword").value,
+      quota:Number($("newQuota").value)||50
+    })});
+    $("newUsername").value="";$("newPassword").value="";
+    loadUsers();toast("اتضاف المستخدم");
+  }catch(e){toast(e.message)}
+}
+async function toggleUser(id,disabled){
+  try{await api("/api/users/"+id,{method:"PATCH",body:JSON.stringify({disabled:!!disabled})});loadUsers()}
+  catch(e){toast(e.message)}
+}
+async function resetPw(id,name){
+  var pw=prompt("كلمة سر جديدة للمستخدم "+name);
+  if(!pw)return;
+  try{await api("/api/users/"+id+"/reset-password",{method:"POST",body:JSON.stringify({password:pw})});toast("اتغيرت كلمة السر")}
+  catch(e){toast(e.message)}
+}
+async function setQuota(id,cur){
+  var q=prompt("الحد الأقصى للعناوين",cur);
+  if(q===null)return;
+  try{await api("/api/users/"+id,{method:"PATCH",body:JSON.stringify({quota:Number(q)})});loadUsers()}
+  catch(e){toast(e.message)}
+}
+async function deleteUser(id,name){
+  if(!confirm("حذف المستخدم "+name+"؟ رسائله وعناوينه هتفضل عند الأدمن كغير مصنفة."))return;
+  try{await api("/api/users/"+id,{method:"DELETE"});loadUsers();toast("اتحذف المستخدم")}
+  catch(e){toast(e.message)}
+}
+
+async function loadSettings(){
+  try{
+    var d=await api("/api/settings");
+    forwardEnabled=d.forward_enabled;
+    $("forwardBtn").textContent=forwardEnabled?"شغالة — اضغط للإيقاف":"موقوفة — اضغط للتشغيل";
+  }catch(e){}
+  renderInstall();
+}
+async function toggleForward(){
+  try{
+    var d=await api("/api/settings",{method:"PATCH",body:JSON.stringify({forward_enabled:!forwardEnabled})});
+    forwardEnabled=d.forward_enabled;loadSettings();toast("اتحفظ الإعداد");
+  }catch(e){toast(e.message)}
+}
+async function changePassword(){
+  try{
+    await api("/api/change-password",{method:"POST",body:JSON.stringify({
+      current_password:$("curPass").value,new_password:$("newPass").value
+    })});
+    $("curPass").value="";$("newPass").value="";toast("اتغيرت كلمة السر ✅");
+  }catch(e){toast(e.message)}
+}
+
+// PWA install
+window.addEventListener("beforeinstallprompt",function(e){
+  e.preventDefault();deferredInstall=e;renderInstall();
+});
+function isIos(){return /iphone|ipad|ipod/i.test(navigator.userAgent)}
+function isStandalone(){return window.matchMedia("(display-mode: standalone)").matches||navigator.standalone===true}
+function installHtml(){
+  if(isStandalone())return '<h2 style="margin-top:0">📱 التطبيق</h2><p class="muted">الصفحة مثبّتة كتطبيق على جهازك ✅</p>';
+  if(deferredInstall)return '<h2 style="margin-top:0">📱 ثبّت التطبيق</h2><p class="muted">ثبّت الصفحة كتطبيق على موبايلك عشان تفتحها من الأيقونة على طول.</p><button onclick="installApp()">تثبيت التطبيق</button>';
+  if(isIos())return '<h2 style="margin-top:0">📱 ثبّت التطبيق على آيفون</h2><p class="muted">افتح الصفحة في Safari، اضغط زر المشاركة ⬆️، وبعدين «إضافة إلى الشاشة الرئيسية». هتظهر أيقونة تفتح البريد كتطبيق.</p>';
+  return '<h2 style="margin-top:0">📱 ثبّت التطبيق</h2><p class="muted">من قائمة المتصفح اختر «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية» عشان تفتح البريد من أيقونة زي أي تطبيق.</p>';
+}
+function renderInstall(){
+  var html=installHtml();
+  ["installCard","installCardLogin","installCardSettings"].forEach(function(id){
+    var el=$(id); if(el)el.innerHTML=html;
+  });
+}
+async function installApp(){
+  if(!deferredInstall)return;
+  deferredInstall.prompt();
+  await deferredInstall.userChoice;
+  deferredInstall=null;renderInstall();
+}
+if("serviceWorker" in navigator){
+  navigator.serviceWorker.register("/sw.js").catch(function(){});
+}
 boot();
 </script></body></html>`;
 
-async function handleApi(request, env, url) {
-  if (url.pathname === "/api/login" && request.method === "POST") {
-    const body = await request.json().catch(() => ({}));
-    if (!env.ADMIN_PASSWORD || !safeEqual(String(body.password || ""), env.ADMIN_PASSWORD)) {
-      return json({ error: "كلمة السر غلط" }, 401);
+// ---------- API ----------
+function publicUser(u) {
+  return { id: u.id, username: u.username, role: u.role, quota: u.quota };
+}
+
+async function handleLogin(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const username = normalizeUsername(body.username);
+  const password = String(body.password || "");
+  if (!username || !password) return json({ error: "اكتب اسم المستخدم وكلمة السر" }, 400);
+  const user = await env.DB.prepare("SELECT * FROM users WHERE username=?1").bind(username).first();
+  if (!user) return json({ error: "اسم المستخدم أو كلمة السر غلط" }, 401);
+  if (user.locked_until && user.locked_until > Date.now()) {
+    const mins = Math.ceil((user.locked_until - Date.now()) / 60_000);
+    return json({ error: `الحساب مقفول مؤقتًا بسبب محاولات غلط كتير، حاول بعد ${mins} دقيقة` }, 429);
+  }
+  const ok = await verifyPassword(password, user);
+  if (!ok) {
+    const failed = (user.failed_attempts || 0) + 1;
+    if (failed >= MAX_FAILED_LOGINS) {
+      await env.DB.prepare("UPDATE users SET failed_attempts=0, locked_until=?1 WHERE id=?2")
+        .bind(Date.now() + LOCK_MS, user.id).run();
+    } else {
+      await env.DB.prepare("UPDATE users SET failed_attempts=?1 WHERE id=?2").bind(failed, user.id).run();
     }
-    const session = await makeSession(env);
-    return json({ ok: true }, 200, {
-      "set-cookie": `tm_session=${encodeURIComponent(session)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}`,
-    });
+    return json({ error: "اسم المستخدم أو كلمة السر غلط" }, 401);
   }
+  if (user.disabled) return json({ error: "الحساب ده معطّل، كلم الأدمن" }, 403);
+  await env.DB.prepare("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?1").bind(user.id).run();
+  const session = await makeSession(env, user.id);
+  return json({ ok: true, user: publicUser(user) }, 200, {
+    "set-cookie": sessionCookie(session, SESSION_DAYS * 86400),
+  });
+}
 
-  if (!(await isAuthed(request, env))) return json({ error: "سجل دخول الأول" }, 401);
+async function countAddresses(env, userId) {
+  const row = await env.DB.prepare("SELECT COUNT(*) AS c FROM addresses WHERE owner_id=?1").bind(userId).first();
+  return Number(row?.c || 0);
+}
 
-  if (url.pathname === "/api/me") return json({ ok: true, domain: DOMAIN });
+async function checkQuota(env, user) {
+  if (user.role === "admin") return true;
+  return (await countAddresses(env, user.id)) < (user.quota ?? DEFAULT_QUOTA);
+}
+
+async function createAddressFor(env, user, address) {
+  const existing = await env.DB.prepare("SELECT address, owner_id FROM addresses WHERE address=?1").bind(address).first();
+  if (existing) {
+    if (existing.owner_id === user.id || user.role === "admin") return { address, existing: true };
+    return { error: "العنوان ده مستخدم بالفعل، اختار اسم تاني", status: 409 };
+  }
+  if (!(await checkQuota(env, user))) {
+    return { error: "وصلت للحد الأقصى لعناوينك، كلم الأدمن يزوده أو احذف عنوان قديم", status: 403 };
+  }
+  const now = Date.now();
+  await env.DB.prepare(
+    "INSERT INTO addresses(address, created_at, last_used_at, owner_id) VALUES(?1, ?2, ?2, ?3)"
+  ).bind(address, now, user.id).run();
+  return { address };
+}
+
+async function handleApi(request, env, url) {
+  await ensureDb(env);
+
+  if (url.pathname === "/api/login" && request.method === "POST") return handleLogin(request, env);
+
+  const user = await sessionUser(request, env);
+  if (!user) return json({ error: "سجل دخول الأول" }, 401);
+  const isAdmin = user.role === "admin";
+  const body = ["POST", "PATCH", "PUT"].includes(request.method)
+    ? await request.json().catch(() => ({}))
+    : {};
+
+  if (url.pathname === "/api/me") return json({ ok: true, domain: DOMAIN, user: publicUser(user) });
   if (url.pathname === "/api/logout" && request.method === "POST") {
-    return json({ ok: true }, 200, { "set-cookie": "tm_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
+    return json({ ok: true }, 200, { "set-cookie": sessionCookie("", 0) });
   }
 
-  if (url.pathname === "/api/generate" && request.method === "POST") {
-    const address = `${randomLocal()}@${DOMAIN}`;
-    await ensureAddress(env, address);
-    return json({ address });
+  if (url.pathname === "/api/dashboard" && request.method === "GET") {
+    const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+    const one = async (sql, ...binds) => {
+      const row = await env.DB.prepare(sql).bind(...binds).first();
+      return Number(row?.c || 0);
+    };
+    const stats = {
+      my_addresses: await one("SELECT COUNT(*) AS c FROM addresses WHERE owner_id=?1", user.id),
+      my_messages: isAdmin
+        ? await one("SELECT COUNT(*) AS c FROM messages")
+        : await one("SELECT COUNT(*) AS c FROM messages WHERE owner_id=?1", user.id),
+      messages_today: isAdmin
+        ? await one("SELECT COUNT(*) AS c FROM messages WHERE received_at>=?1", dayStart.getTime())
+        : await one("SELECT COUNT(*) AS c FROM messages WHERE owner_id=?1 AND received_at>=?2", user.id, dayStart.getTime()),
+    };
+    if (isAdmin) {
+      stats.total_users = await one("SELECT COUNT(*) AS c FROM users");
+      stats.total_addresses = await one("SELECT COUNT(*) AS c FROM addresses");
+      stats.total_messages = await one("SELECT COUNT(*) AS c FROM messages");
+    }
+    const recentStmt = isAdmin
+      ? env.DB.prepare(
+          `SELECT m.id, m.recipient, m.sender, m.subject, m.code, m.received_at, m.owner_id,
+                  u.username AS owner_username, substr(m.body_text,1,220) AS preview
+           FROM messages m LEFT JOIN users u ON u.id=m.owner_id
+           ORDER BY m.received_at DESC, m.id DESC LIMIT 5`
+        )
+      : env.DB.prepare(
+          `SELECT m.id, m.recipient, m.sender, m.subject, m.code, m.received_at, m.owner_id,
+                  u.username AS owner_username, substr(m.body_text,1,220) AS preview
+           FROM messages m LEFT JOIN users u ON u.id=m.owner_id
+           WHERE m.owner_id=?1 ORDER BY m.received_at DESC, m.id DESC LIMIT 5`
+        ).bind(user.id);
+    const recent = await recentStmt.all();
+    return json({ stats, recent: recent.results || [] });
   }
 
-  if (url.pathname === "/api/address" && request.method === "POST") {
-    const body = await request.json().catch(() => ({}));
-    const address = normalizeAddress(body.address);
-    if (!address) return json({ error: "العنوان غير صحيح، لازم ينتهي بـ @outlooka.shop" }, 400);
-    await ensureAddress(env, address);
-    return json({ address });
-  }
-
+  // Addresses
   if (url.pathname === "/api/addresses" && request.method === "GET") {
-    const rows = await env.DB.prepare(
-      `SELECT a.address, a.last_used_at, COUNT(m.id) AS count
-       FROM addresses a LEFT JOIN messages m ON m.recipient=a.address
-       GROUP BY a.address ORDER BY a.last_used_at DESC LIMIT 100`
-    ).all();
+    const stmt = isAdmin
+      ? env.DB.prepare(
+          `SELECT a.address, a.owner_id, a.last_used_at, u.username AS owner_username, COUNT(m.id) AS count
+           FROM addresses a LEFT JOIN users u ON u.id=a.owner_id
+           LEFT JOIN messages m ON m.recipient=a.address
+           GROUP BY a.address ORDER BY a.last_used_at DESC LIMIT 500`
+        )
+      : env.DB.prepare(
+          `SELECT a.address, a.owner_id, a.last_used_at, u.username AS owner_username, COUNT(m.id) AS count
+           FROM addresses a LEFT JOIN users u ON u.id=a.owner_id
+           LEFT JOIN messages m ON m.recipient=a.address
+           WHERE a.owner_id=?1 GROUP BY a.address ORDER BY a.last_used_at DESC LIMIT 500`
+        ).bind(user.id);
+    const rows = await stmt.all();
     return json({ addresses: rows.results || [] });
   }
 
+  if ((url.pathname === "/api/addresses/generate" || url.pathname === "/api/generate") && request.method === "POST") {
+    if (!(await checkQuota(env, user))) {
+      return json({ error: "وصلت للحد الأقصى لعناوينك، كلم الأدمن يزوده أو احذف عنوان قديم" }, 403);
+    }
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const address = `${randomLocal()}@${DOMAIN}`;
+      const taken = await env.DB.prepare("SELECT address FROM addresses WHERE address=?1").bind(address).first();
+      if (taken) continue;
+      const now = Date.now();
+      try {
+        await env.DB.prepare(
+          "INSERT INTO addresses(address, created_at, last_used_at, owner_id) VALUES(?1, ?2, ?2, ?3)"
+        ).bind(address, now, user.id).run();
+        return json({ address });
+      } catch { /* collision, retry */ }
+    }
+    return json({ error: "معرفناش نولد عنوان فريد، حاول تاني" }, 500);
+  }
+
+  if ((url.pathname === "/api/addresses" || url.pathname === "/api/address") && request.method === "POST") {
+    const address = normalizeAddress(body.address);
+    if (!address) return json({ error: "العنوان غير صحيح، لازم ينتهي بـ @outlooka.shop" }, 400);
+    const result = await createAddressFor(env, user, address);
+    if (result.error) return json({ error: result.error }, result.status);
+    return json({ address: result.address });
+  }
+
+  const addrMatch = url.pathname.match(/^\/api\/addresses\/(.+)$/);
+  if (addrMatch && request.method === "DELETE") {
+    const address = normalizeAddress(decodeURIComponent(addrMatch[1]));
+    if (!address) return json({ error: "العنوان غير صحيح" }, 400);
+    const row = await env.DB.prepare("SELECT owner_id FROM addresses WHERE address=?1").bind(address).first();
+    if (!row) return json({ error: "العنوان مش موجود" }, 404);
+    if (!isAdmin && row.owner_id !== user.id) return json({ error: "العنوان ده مش بتاعك" }, 403);
+    await env.DB.prepare("DELETE FROM messages WHERE recipient=?1").bind(address).run();
+    await env.DB.prepare("DELETE FROM addresses WHERE address=?1").bind(address).run();
+    return json({ ok: true });
+  }
+
+  // Messages
   if (url.pathname === "/api/messages" && request.method === "GET") {
+    const where = [];
+    const binds = [];
+    if (!isAdmin) {
+      where.push("m.owner_id=?");
+      binds.push(user.id);
+    } else if (url.searchParams.get("user_id")) {
+      const uid = url.searchParams.get("user_id");
+      if (uid === "unassigned") where.push("m.owner_id IS NULL");
+      else if (/^\d+$/.test(uid)) { where.push("m.owner_id=?"); binds.push(Number(uid)); }
+    }
     const address = normalizeAddress(url.searchParams.get("address") || "");
-    const stmt = address
-      ? env.DB.prepare(
-          `SELECT id, recipient, sender, subject, code, received_at, substr(body_text,1,220) AS preview
-           FROM messages WHERE recipient=?1 ORDER BY received_at DESC, id DESC LIMIT 10`
-        ).bind(address)
-      : env.DB.prepare(
-          `SELECT id, recipient, sender, subject, code, received_at, substr(body_text,1,220) AS preview
-           FROM messages ORDER BY received_at DESC, id DESC LIMIT 100`
-        );
-    const rows = await stmt.all();
-    return json({ messages: rows.results || [] });
+    if (address) { where.push("m.recipient=?"); binds.push(address); }
+    const q = (url.searchParams.get("q") || "").trim();
+    if (q) {
+      where.push("(m.subject LIKE ? OR m.sender LIKE ? OR m.recipient LIKE ? OR m.body_text LIKE ?)");
+      const like = `%${q.replaceAll("%", "").replaceAll("_", "")}%`;
+      binds.push(like, like, like, like);
+    }
+    const sql =
+      `SELECT m.id, m.recipient, m.sender, m.subject, m.code, m.received_at, m.owner_id,
+              u.username AS owner_username, substr(m.body_text,1,220) AS preview
+       FROM messages m LEFT JOIN users u ON u.id=m.owner_id
+       ${where.length ? "WHERE " + where.join(" AND ") : ""}
+       ORDER BY m.received_at DESC, m.id DESC LIMIT 100`;
+    const rows = await env.DB.prepare(sql).bind(...binds).all();
+    const messages = rows.results || [];
+    const groups = {};
+    for (const m of messages) {
+      const key = m.owner_username || "unassigned";
+      groups[key] = (groups[key] || 0) + 1;
+    }
+    return json({ messages, groups });
   }
 
   const messageMatch = url.pathname.match(/^\/api\/messages\/(\d+)$/);
-  if (messageMatch && request.method === "GET") {
-    const message = await env.DB.prepare("SELECT * FROM messages WHERE id=?1").bind(Number(messageMatch[1])).first();
-    if (!message) return json({ error: "الرسالة مش موجودة" }, 404);
+  if (messageMatch && (request.method === "GET" || request.method === "DELETE")) {
+    const id = Number(messageMatch[1]);
+    const message = await env.DB.prepare(
+      `SELECT m.*, u.username AS owner_username FROM messages m
+       LEFT JOIN users u ON u.id=m.owner_id WHERE m.id=?1`
+    ).bind(id).first();
+    if (!message || (!isAdmin && message.owner_id !== user.id)) {
+      return json({ error: "الرسالة مش موجودة" }, 404);
+    }
+    if (request.method === "DELETE") {
+      await env.DB.prepare("DELETE FROM messages WHERE id=?1").bind(id).run();
+      return json({ ok: true });
+    }
     return json({ message });
   }
-  if (messageMatch && request.method === "DELETE") {
-    await env.DB.prepare("DELETE FROM messages WHERE id=?1").bind(Number(messageMatch[1])).run();
+
+  // Users (admin only)
+  if (url.pathname.startsWith("/api/users")) {
+    if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
+
+    if (url.pathname === "/api/users" && request.method === "GET") {
+      const rows = await env.DB.prepare(
+        `SELECT u.id, u.username, u.role, u.quota, u.disabled, u.created_at,
+                (SELECT COUNT(*) FROM addresses a WHERE a.owner_id=u.id) AS address_count,
+                (SELECT COUNT(*) FROM messages m WHERE m.owner_id=u.id) AS message_count
+         FROM users u ORDER BY u.role DESC, u.username ASC`
+      ).all();
+      return json({ users: rows.results || [] });
+    }
+
+    if (url.pathname === "/api/users" && request.method === "POST") {
+      const username = normalizeUsername(body.username);
+      const password = String(body.password || "");
+      if (!username) return json({ error: "اسم المستخدم لازم يكون حروف إنجليزية وأرقام (2-32)" }, 400);
+      if (password.length < 6) return json({ error: "كلمة السر لازم 6 حروف على الأقل" }, 400);
+      let quota = Number(body.quota);
+      if (!Number.isFinite(quota) || quota < 1) quota = DEFAULT_QUOTA;
+      quota = Math.min(Math.floor(quota), 10000);
+      const exists = await env.DB.prepare("SELECT id FROM users WHERE username=?1").bind(username).first();
+      if (exists) return json({ error: "اسم المستخدم ده موجود بالفعل" }, 409);
+      const { hash, salt, iterations } = await hashPassword(password);
+      const result = await env.DB.prepare(
+        `INSERT INTO users(username, password_hash, salt, iterations, role, quota, created_at)
+         VALUES(?1, ?2, ?3, ?4, 'user', ?5, ?6)`
+      ).bind(username, hash, salt, iterations, quota, Date.now()).run();
+      return json({ ok: true, user: { id: result.meta?.last_row_id, username, role: "user", quota } }, 201);
+    }
+
+    const userMatch = url.pathname.match(/^\/api\/users\/(\d+)$/);
+    const resetMatch = url.pathname.match(/^\/api\/users\/(\d+)\/reset-password$/);
+
+    if (resetMatch && request.method === "POST") {
+      const password = String(body.password || "");
+      if (password.length < 6) return json({ error: "كلمة السر لازم 6 حروف على الأقل" }, 400);
+      const target = await env.DB.prepare("SELECT id FROM users WHERE id=?1").bind(Number(resetMatch[1])).first();
+      if (!target) return json({ error: "المستخدم مش موجود" }, 404);
+      const { hash, salt, iterations } = await hashPassword(password);
+      await env.DB.prepare(
+        "UPDATE users SET password_hash=?1, salt=?2, iterations=?3, failed_attempts=0, locked_until=0 WHERE id=?4"
+      ).bind(hash, salt, iterations, target.id).run();
+      return json({ ok: true });
+    }
+
+    if (userMatch && request.method === "PATCH") {
+      const target = await env.DB.prepare("SELECT id, role FROM users WHERE id=?1").bind(Number(userMatch[1])).first();
+      if (!target) return json({ error: "المستخدم مش موجود" }, 404);
+      if (body.disabled !== undefined) {
+        if (target.id === user.id) return json({ error: "مش هتعطل حسابك انت" }, 400);
+        await env.DB.prepare("UPDATE users SET disabled=?1 WHERE id=?2")
+          .bind(body.disabled ? 1 : 0, target.id).run();
+      }
+      if (body.quota !== undefined) {
+        let quota = Math.floor(Number(body.quota));
+        if (!Number.isFinite(quota) || quota < 1) return json({ error: "الحد الأقصى لازم رقم موجب" }, 400);
+        quota = Math.min(quota, 10000);
+        await env.DB.prepare("UPDATE users SET quota=?1 WHERE id=?2").bind(quota, target.id).run();
+      }
+      return json({ ok: true });
+    }
+
+    if (userMatch && request.method === "DELETE") {
+      const target = await env.DB.prepare("SELECT id, role FROM users WHERE id=?1").bind(Number(userMatch[1])).first();
+      if (!target) return json({ error: "المستخدم مش موجود" }, 404);
+      if (target.role === "admin" || target.id === user.id) {
+        return json({ error: "مش هتحذف حساب الأدمن" }, 400);
+      }
+      // Keep their mail/addresses as unassigned (visible to admin only).
+      await env.DB.prepare("UPDATE addresses SET owner_id=NULL WHERE owner_id=?1").bind(target.id).run();
+      await env.DB.prepare("UPDATE messages SET owner_id=NULL WHERE owner_id=?1").bind(target.id).run();
+      await env.DB.prepare("DELETE FROM users WHERE id=?1").bind(target.id).run();
+      return json({ ok: true });
+    }
+
+    return json({ error: "مش موجود" }, 404);
+  }
+
+  // Settings + own password
+  if (url.pathname === "/api/settings" && request.method === "GET") {
+    return json({
+      forward_enabled: (await getSetting(env, "forward_enabled", "1")) !== "0",
+      retention: MAX_PER_ADDRESS,
+    });
+  }
+  if (url.pathname === "/api/settings" && request.method === "PATCH") {
+    if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
+    if (body.forward_enabled !== undefined) {
+      await setSetting(env, "forward_enabled", body.forward_enabled ? "1" : "0");
+    }
+    return json({ ok: true, forward_enabled: (await getSetting(env, "forward_enabled", "1")) !== "0" });
+  }
+
+  if (url.pathname === "/api/change-password" && request.method === "POST") {
+    const current = String(body.current_password || "");
+    const next = String(body.new_password || "");
+    if (next.length < 6) return json({ error: "كلمة السر الجديدة لازم 6 حروف على الأقل" }, 400);
+    const full = await env.DB.prepare("SELECT * FROM users WHERE id=?1").bind(user.id).first();
+    if (!(await verifyPassword(current, full))) return json({ error: "كلمة السر الحالية غلط" }, 401);
+    const { hash, salt, iterations } = await hashPassword(next);
+    await env.DB.prepare("UPDATE users SET password_hash=?1, salt=?2, iterations=?3 WHERE id=?4")
+      .bind(hash, salt, iterations, user.id).run();
     return json({ ok: true });
   }
 
@@ -369,6 +1215,22 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) return handleApi(request, env, url);
+    if (url.pathname === "/manifest.webmanifest") {
+      return new Response(JSON.stringify(MANIFEST), {
+        headers: { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "public, max-age=86400" },
+      });
+    }
+    if (url.pathname === "/sw.js") {
+      return new Response(SERVICE_WORKER, {
+        headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "no-cache", "service-worker-allowed": "/" },
+      });
+    }
+    if (url.pathname === "/icon-192.png" || url.pathname === "/icon-512.png") {
+      const b64 = url.pathname.includes("192") ? ICON_192_B64 : ICON_512_B64;
+      return new Response(b64urlDecode(b64.replaceAll("+", "-").replaceAll("/", "_")), {
+        headers: { "content-type": "image/png", "cache-control": "public, max-age=604800, immutable" },
+      });
+    }
     return new Response(UI, {
       headers: {
         "content-type": "text/html; charset=utf-8",
@@ -385,10 +1247,11 @@ export default {
       message.setReject("Unknown address");
       return;
     }
+    await ensureDb(env);
     const rawBuffer = await new Response(message.raw).arrayBuffer();
     const raw = dec.decode(rawBuffer.slice(0, MAX_RAW_BYTES));
     ctx.waitUntil(storeMessage(env, recipient, message.from, raw));
-    if (env.FORWARD_TO) {
+    if (env.FORWARD_TO && (await getSetting(env, "forward_enabled", "1")) !== "0") {
       try {
         await message.forward(env.FORWARD_TO);
       } catch {
