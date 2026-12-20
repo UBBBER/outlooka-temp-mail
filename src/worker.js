@@ -144,6 +144,7 @@ function ensureDb(env) {
            body_text TEXT NOT NULL DEFAULT '',
            body_html TEXT NOT NULL DEFAULT '',
            code TEXT NOT NULL DEFAULT '',
+           translated_text TEXT NOT NULL DEFAULT '',
            received_at INTEGER NOT NULL,
            owner_id INTEGER
          )`,
@@ -155,6 +156,7 @@ function ensureDb(env) {
       for (const sql of [
         "ALTER TABLE addresses ADD COLUMN owner_id INTEGER",
         "ALTER TABLE messages ADD COLUMN owner_id INTEGER",
+        "ALTER TABLE messages ADD COLUMN translated_text TEXT NOT NULL DEFAULT ''",
       ]) {
         try { await env.DB.prepare(sql).run(); } catch { /* already exists */ }
       }
@@ -319,26 +321,126 @@ export function parseMime(raw) {
       .replace(/<br\s*\/?>/gi, "\n")
       .replace(/<\/p>/gi, "\n\n")
       .replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/gi, " ")
-      .replace(/&amp;/gi, "&")
-      .replace(/&lt;/gi, "<")
-      .replace(/&gt;/gi, ">")
-      .replace(/[ \t]+/g, " ")
       .trim();
+    text = cleanText(text);
   }
 
   return {
-    subject: decodeEncodedWords(headers.subject || "(بدون عنوان)"),
-    from: decodeEncodedWords(headers.from || ""),
+    subject: cleanText(decodeEncodedWords(headers.subject || "(بدون عنوان)")) || "(بدون عنوان)",
+    from: cleanText(decodeEncodedWords(headers.from || "")),
     date: headers.date || "",
-    text: text.slice(0, 200_000),
+    text: cleanText(text).slice(0, 200_000),
     html: html.slice(0, 300_000),
   };
 }
 
-function extractCode(text) {
-  const match = String(text || "").match(/(?:code|otp|رمز|كود)[^\d]{0,30}(\d{4,8})/i) || String(text || "").match(/\b(\d{6})\b/);
-  return match ? match[1] : "";
+const NAMED_ENTITIES = {
+  nbsp: " ", shy: "", zwnj: "", zwj: "", amp: "&", lt: "<", gt: ">",
+  quot: '"', apos: "'", copy: "©", reg: "®", trade: "™", hellip: "…",
+  mdash: "—", ndash: "–", lsquo: "'", rsquo: "'", ldquo: '"', rdquo: '"',
+  laquo: "«", raquo: "»", middot: "·", bull: "•", deg: "°",
+};
+
+export function cleanText(value) {
+  let t = String(value || "");
+  t = t.replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+    const cp = parseInt(hex, 16);
+    return cp > 0 && cp < 0x110000 ? String.fromCodePoint(cp) : "";
+  });
+  t = t.replace(/&#(\d+);/g, (_, dec) => {
+    const cp = parseInt(dec, 10);
+    return cp > 0 && cp < 0x110000 ? String.fromCodePoint(cp) : "";
+  });
+  t = t.replace(/&([a-z]+);/gi, (m, name) => {
+    const v = NAMED_ENTITIES[name.toLowerCase()];
+    return v === undefined ? " " : v;
+  });
+  // Zero-width / soft-hyphen / bidi-control junk mailers sprinkle in previews.
+  t = t.replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, "");
+  t = t.replace(/\r\n?/g, "\n");
+  t = t.split("\n").map((line) => line.replace(/[ \t]+/g, " ").trim()).join("\n");
+  t = t.replace(/\n{3,}/g, "\n\n").trim();
+  return t;
+}
+
+function normalizeDigits(text) {
+  return String(text || "").replace(/[\u0660-\u0669\u06f0-\u06f9]/g, (ch) => {
+    const cp = ch.codePointAt(0);
+    return String(cp >= 0x06f0 ? cp - 0x06f0 : cp - 0x0660);
+  });
+}
+
+const CODE_KEYWORDS = "(?:verification\\s*code|security\\s*code|one[- ]?time\\s*(?:password|code|pin)?|passcode|otp|pin\\s*code|code|رمز(?:\\s*التحقق)?|كود(?:\\s*التحقق)?|رقم\\s*التحقق)";
+
+// Score-based extraction: subject codes and keyword-adjacent codes win;
+// years, money amounts, dates and long tracking/phone numbers are rejected.
+export function extractCode(subject, body) {
+  // Backward compat: extractCode(singleText)
+  if (body === undefined) { body = subject; subject = ""; }
+  const subj = normalizeDigits(cleanText(subject));
+  const text = normalizeDigits(cleanText(body));
+  const candidates = [];
+  const add = (raw, score, context) => {
+    const digits = String(raw || "").replace(/[ -]/g, "");
+    if (!/^\d{4,8}$/.test(digits)) return;
+    const ctx = String(context || "");
+    // Money / decimals / percentages are not codes.
+    if (/[$€£¥]\s*$/.test(ctx.slice(0, ctx.indexOf(raw))) ) return;
+    candidates.push({ digits, score });
+  };
+  const scan = (hay, base, isSubject) => {
+    if (!hay) return;
+    let m;
+    // Keyword before the number: "code is 1234", "رمز التحقق: 123456"
+    const kwBefore = new RegExp(CODE_KEYWORDS + "[^\\d]{0,40}?(?<!\\d)(\\d{4,8})(?!\\d)", "gi");
+    while ((m = kwBefore.exec(hay))) add(m[1], base + 100, m[0]);
+    // Keyword after the number: "123456 is your code"
+    const kwAfter = new RegExp("(?<!\\d)(\\d{4,8})(?!\\d)[^\\d]{0,30}?" + CODE_KEYWORDS, "gi");
+    while ((m = kwAfter.exec(hay))) add(m[1], base + 95, m[0]);
+    // "Do not share: 5376" / "Subject: 1234" style, mainly in subject.
+    const colon = /[:：]\s*(?<!\d)(\d{4,8})(?!\d)/g;
+    while ((m = colon.exec(hay))) add(m[1], base + (isSubject ? 90 : 40), m[0]);
+    // Standalone groups (allow 123 456 / 123-456), with rejection filters.
+    const standalone = /(?<![\d$€£¥.,/-])(\d{3}[ -]\d{3}|\d{4,8})(?![\d.,/-])/g;
+    while ((m = standalone.exec(hay))) {
+      const digits = m[1].replace(/[ -]/g, "");
+      const before = hay.slice(Math.max(0, m.index - 25), m.index);
+      const after = hay.slice(m.index + m[1].length, m.index + m[1].length + 25);
+      if (/[$€£¥]\s*$/.test(before)) continue;                       // amount
+      if (/^\s*(?:egp|usd|eur|جنيه|ريال|دولار|%|٪)/i.test(after)) continue; // amount/percent
+      if (/(?:19|20)\d{2}$/.test(digits) && digits.length === 4 && !isSubject) continue; // year in body
+      if (/(?:19|20)\d{2}$/.test(digits) && digits.length === 4 && isSubject
+          && !/(?:code|otp|share|رمز|كود)/i.test(hay)) continue;     // year in subject
+      let score = base + (digits.length === 6 ? 50 : digits.length === 4 ? 30 : 40);
+      if (isSubject) score += 25;
+      add(m[1], score, m[0]);
+    }
+  };
+  scan(subj, 1000, true);
+  scan(text, 0, false);
+  if (!candidates.length) return "";
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].digits;
+}
+
+// Fill in a missing code on read (legacy rows stored before extraction
+// handled subject/4-digit codes) and persist it so it sticks.
+async function backfillCode(env, message) {
+  if (!message) return message;
+  message.subject = cleanText(message.subject);
+  if (message.preview !== undefined) message.preview = cleanText(message.preview).slice(0, 220);
+  if (!message.code) {
+    const found = extractCode(message.subject, message.body_text || message._body || message.preview || "");
+    if (found) {
+      message.code = found;
+      try {
+        await env.DB.prepare("UPDATE messages SET code=?1 WHERE id=?2 AND (code IS NULL OR code='')")
+          .bind(found, message.id).run();
+      } catch { /* display value still returned */ }
+    }
+  }
+  delete message._body;
+  return message;
 }
 
 // ---------- storing incoming mail ----------
@@ -360,7 +462,7 @@ async function storeMessage(env, recipient, sender, raw) {
     parsed.subject,
     parsed.text,
     parsed.html,
-    extractCode(`${parsed.subject}\n${parsed.text}`),
+    extractCode(parsed.subject, parsed.text),
     now,
     ownerId
   ).run();
@@ -460,7 +562,17 @@ button.small{padding:6px 10px;font-size:13px;border-radius:9px}
 .stat{background:#0c1d15;border:1px solid #1b4a34;border-radius:16px;padding:16px}
 .stat .num{font-size:32px;font-weight:900;color:#20e38a}.stat .lbl{color:#9fc7b2;margin-top:4px}
 .address{direction:ltr;text-align:left;font-size:20px;font-weight:800;word-break:break-all;background:#06110c;border:1px dashed #20e38a;border-radius:14px;padding:14px;margin:12px 0}
-.msg{border-top:1px solid #1b4a34;padding:13px 2px;cursor:pointer}.msg:hover{background:#0a1811}
+.msg{border:1px solid #1b4a34;border-radius:16px;padding:14px;margin:10px 0;cursor:pointer;background:#0a1811}.msg:hover{border-color:#20e38a}
+.msg.newest{border-color:#20e38a;box-shadow:0 0 0 1px #20e38a inset}
+.msgTop{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.newPill{background:#20e38a;color:#032114;border-radius:999px;padding:1px 10px;font-size:12.5px;font-weight:800;white-space:nowrap}
+.preview{color:#9fc7b2;line-height:1.7;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:6px}
+.codeChip{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#06110c;border:1px dashed #20e38a;border-radius:14px;padding:10px 14px;margin:10px 0}
+.codeChip .codeNum{direction:ltr;font-size:30px;letter-spacing:5px;font-weight:900;color:#20e38a}
+.codeChip button{margin-inline-start:auto}
+.quickGen{background:linear-gradient(135deg,#0c2a1b,#0c1d15);border:1px solid #20e38a;border-radius:18px;padding:16px;margin:14px 0}
+.quickGen .address{font-size:22px;text-align:center}
+.relTime{color:#20e38a;font-weight:700}
 .subject{font-weight:800;font-size:16px}.meta{color:#9fc7b2;font-size:13.5px;line-height:1.8;word-break:break-word}
 .pill{display:inline-block;background:#123626;border:1px solid #27634a;border-radius:999px;padding:1px 9px;margin:2px;font-size:13px}
 .code{direction:ltr;font-size:30px;letter-spacing:5px;font-weight:900;color:#20e38a;margin:8px 0}
@@ -509,6 +621,14 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
   <main class="main">
     <section id="view-dashboard" class="view">
       <h1>لوحة التحكم</h1>
+      <div class="quickGen">
+        <h2 style="margin-top:0">🎲 عنوان بريد جديد بسرعة</h2>
+        <div id="latestAddrDash" class="address">—</div>
+        <div class="row" style="justify-content:center">
+          <button onclick="generateAddr()" style="font-size:17px;padding:13px 22px">توليد عنوان جديد</button>
+          <button class="secondary" onclick="copyText(currentAddr)">📋 نسخ العنوان</button>
+        </div>
+      </div>
       <div class="stats" id="stats"></div>
       <div class="card" id="installCard"></div>
       <div class="card"><h2 style="margin-top:0">أحدث الرسائل</h2><div id="recent"></div></div>
@@ -516,6 +636,13 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
 
     <section id="view-inbox" class="view hidden">
       <h1>صندوق البريد</h1>
+      <div class="quickGen">
+        <div id="latestAddrInbox" class="address">—</div>
+        <div class="row" style="justify-content:center">
+          <button onclick="generateAddr()" style="font-size:16px;padding:12px 20px">🎲 توليد عنوان جديد</button>
+          <button class="secondary" onclick="copyText(currentAddr)">📋 نسخ العنوان</button>
+        </div>
+      </div>
       <div class="card">
         <div class="row">
           <input id="searchQ" placeholder="بحث في العنوان أو المرسل أو النص…" style="flex:2" oninput="debouncedInbox()">
@@ -523,7 +650,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
           <select id="userFilter" class="hidden" onchange="loadInbox()"><option value="">كل المستخدمين</option></select>
           <button class="secondary" onclick="loadInbox()">تحديث</button>
         </div>
-        <p class="muted" id="inboxStatus">بيتحدث تلقائيًا كل 10 ثوانٍ. آخر 10 رسائل فقط لكل عنوان.</p>
+        <p class="muted" id="inboxStatus">بيتحدث تلقائيًا كل 5 ثوانٍ. آخر 10 رسائل فقط لكل عنوان.</p>
         <div id="messages"></div>
       </div>
       <div id="detail" class="card hidden"></div>
@@ -600,13 +727,42 @@ async function api(path,options){
   return d;
 }
 function fmtDate(ts){return new Date(ts).toLocaleString("ar-EG")}
-function msgHtml(m,showOwner){
-  return '<article class="msg" onclick="openMessage('+m.id+')"><div class="subject">'+esc(m.subject)+'</div>'
-    +'<div class="meta">من: '+esc(m.sender)+'<br>وصلت إلى: <span class="ltr">'+esc(m.recipient)+'</span>'
-    +(showOwner?' <span class="pill">'+esc(m.owner_username||"غير مصنفة")+'</span>':"")
-    +'<br>'+fmtDate(m.received_at)
-    +(m.code?' <span class="pill">كود: <b class="ltr">'+esc(m.code)+'</b></span>':"")
-    +'</div><div class="muted">'+esc(m.preview||"")+'</div></article>';
+function relTime(ts){
+  var diff=Math.max(0,Date.now()-ts), min=Math.floor(diff/60000);
+  if(min<1)return "الآن";
+  if(min===1)return "منذ دقيقة";
+  if(min===2)return "منذ دقيقتين";
+  if(min<60)return "منذ "+min+" دقيقة";
+  var h=Math.floor(min/60);
+  if(h===1)return "منذ ساعة";
+  if(h===2)return "منذ ساعتين";
+  if(h<24)return "منذ "+h+" ساعة";
+  var d=Math.floor(h/24);
+  if(d===1)return "منذ يوم";
+  if(d===2)return "منذ يومين";
+  return "منذ "+d+" يوم";
+}
+function copyCode(ev,code){
+  if(ev){ev.stopPropagation();ev.preventDefault()}
+  copyText(code);
+}
+function codeChipHtml(code){
+  if(!code)return "";
+  return '<div class="codeChip"><span class="muted">كود التحقق</span>'
+    +'<span class="codeNum">'+esc(code)+'</span>'
+    +'<button onclick="copyCode(event,\''+esc(code)+'\')">📋 نسخ الكود</button></div>';
+}
+function msgHtml(m,showOwner,isNewest){
+  return '<article class="msg'+(isNewest?" newest":"")+'" onclick="openMessage('+m.id+')">'
+    +'<div class="msgTop"><div class="subject">'+esc(m.subject)+'</div>'
+    +(isNewest?'<span class="newPill">الأحدث</span>':"")+'</div>'
+    +'<div class="meta">من: '+esc(m.sender)
+    +'<br>وصلت إلى: <span class="ltr">'+esc(m.recipient)+'</span>'
+    +(showOwner?' <span class="pill">👤 '+esc(m.owner_username||"غير مصنفة")+'</span>':"")
+    +'<br><span class="relTime">'+relTime(m.received_at)+'</span> · '+fmtDate(m.received_at)+'</div>'
+    +codeChipHtml(m.code)
+    +(m.preview?'<div class="preview">'+esc(m.preview)+'</div>':"")
+    +'</article>';
 }
 
 async function boot(){
@@ -625,8 +781,11 @@ function enterApp(){
   renderInstall();
   showView("dashboard");
   setInterval(function(){
-    if(!$("view-inbox").classList.contains("hidden"))loadInbox(true);
-  },10000);
+    if(document.visibilityState==="visible"&&!$("view-inbox").classList.contains("hidden"))loadInbox(true);
+  },5000);
+  document.addEventListener("visibilitychange",function(){
+    if(document.visibilityState==="visible"&&!$("view-inbox").classList.contains("hidden"))loadInbox(true);
+  });
 }
 async function doLogin(){
   try{
@@ -655,7 +814,8 @@ async function loadDashboard(){
     cards.push(["عناويني",s.my_addresses],["رسائلي",s.my_messages],["رسائل اليوم",s.messages_today]);
     if(me.role==="admin")cards.push(["المستخدمون",s.total_users],["كل العناوين",s.total_addresses],["كل الرسائل",s.total_messages]);
     $("stats").innerHTML=cards.map(function(c){return '<div class="stat"><div class="num">'+c[1]+'</div><div class="lbl">'+c[0]+'</div></div>'}).join("");
-    $("recent").innerHTML=d.recent.length?d.recent.map(function(m){return msgHtml(m,me.role==="admin")}).join(""):'<p class="muted">لسه مفيش رسائل.</p>';
+    if(d.latest_address&&!currentAddr){currentAddr=d.latest_address;renderLatestAddr()}
+    $("recent").innerHTML=d.recent.length?d.recent.map(function(m,i){return msgHtml(m,me.role==="admin",i===0)}).join(""):'<p class="muted">لسه مفيش رسائل.</p>';
   }catch(e){toast(e.message)}
 }
 
@@ -685,7 +845,8 @@ async function loadInbox(quiet){
     if($("addrFilter").value)q.push("address="+encodeURIComponent($("addrFilter").value));
     if(me.role==="admin"&&$("userFilter").value)q.push("user_id="+encodeURIComponent($("userFilter").value));
     var d=await api("/api/messages"+(q.length?"?"+q.join("&"):""));
-    if(!d.messages.length){$("messages").innerHTML='<p class="muted">مفيش رسائل مطابقة. ولّد عنوانًا من «عناويني» وابعت له رسالة وهتظهر هنا.</p>';return}
+    $("inboxStatus").textContent="آخر تحديث: "+new Date().toLocaleTimeString("ar-EG")+" — بيتحدث تلقائيًا كل 5 ثوانٍ، وآخر 10 رسائل فقط لكل عنوان.";
+    if(!d.messages.length){$("messages").innerHTML='<p class="muted">مفيش رسائل مطابقة. ولّد عنوانًا من فوق وابعت له رسالة وهتظهر هنا.</p>';return}
     if(me.role==="admin"&&!$("userFilter").value){
       var groups={}, order=[];
       d.messages.forEach(function(m){
@@ -695,29 +856,55 @@ async function loadInbox(quiet){
       });
       $("messages").innerHTML=order.map(function(k){
         return '<h3 class="groupHead">👤 '+esc(k)+' ('+groups[k].length+')</h3>'
-          +groups[k].map(function(m){return msgHtml(m,false)}).join("");
+          +groups[k].map(function(m){return msgHtml(m,false,m.id===d.messages[0].id)}).join("");
       }).join("");
     }else{
-      $("messages").innerHTML=d.messages.map(function(m){return msgHtml(m,me.role==="admin")}).join("");
+      $("messages").innerHTML=d.messages.map(function(m,i){return msgHtml(m,me.role==="admin",i===0)}).join("");
     }
-    if(!quiet)$("inboxStatus").textContent="آخر تحديث: "+new Date().toLocaleTimeString("ar-EG")+" — بيتحدث تلقائيًا كل 10 ثوانٍ.";
   }catch(e){if(!quiet)toast(e.message)}
 }
+var currentMsg=null, showingTranslation=false;
 async function openMessage(id){
   try{
-    var d=await api("/api/messages/"+id), m=d.message;
+    var d=await api("/api/messages/"+id);
+    currentMsg=d.message; showingTranslation=false;
     showViewKeep("inbox");
-    $("detail").classList.remove("hidden");
-    $("detail").innerHTML='<h2 style="margin-top:0">'+esc(m.subject)+'</h2>'
-      +'<div class="meta">من: '+esc(m.sender)+'<br>إلى: <span class="ltr">'+esc(m.recipient)+'</span>'
-      +(me.role==="admin"?' <span class="pill">'+esc(m.owner_username||"غير مصنفة")+'</span>':"")
-      +'<br>'+fmtDate(m.received_at)+'</div>'
-      +(m.code?'<p style="margin-bottom:0">كود التحقق</p><div class="code">'+esc(m.code)+'</div><button onclick="copyText(\\''+esc(m.code)+'\\')">نسخ الكود</button>':"")
-      +'<pre>'+esc(m.body_text||"(لا يوجد نص)")+'</pre>'
-      +'<button class="danger" onclick="deleteMessage('+m.id+')">حذف الرسالة</button>';
+    renderDetail();
     $("detail").scrollIntoView({behavior:"smooth"});
   }catch(e){toast(e.message)}
 }
+function renderDetail(){
+  var m=currentMsg; if(!m)return;
+  $("detail").classList.remove("hidden");
+  var hasTr=!!m.translated_text;
+  $("detail").innerHTML='<h2 style="margin-top:0">'+esc(m.subject)+'</h2>'
+    +'<div class="meta">من: '+esc(m.sender)+'<br>إلى: <span class="ltr">'+esc(m.recipient)+'</span>'
+    +(me.role==="admin"?' <span class="pill">👤 '+esc(m.owner_username||"غير مصنفة")+'</span>':"")
+    +'<br><span class="relTime">'+relTime(m.received_at)+'</span> · '+fmtDate(m.received_at)+'</div>'
+    +codeChipHtml(m.code)
+    +'<div class="row" style="margin:10px 0">'
+    +(hasTr
+      ?'<button class="secondary" onclick="toggleTranslation()">'+(showingTranslation?"عرض الأصل":"عرض الترجمة العربية")+'</button>'
+      :'<button class="secondary" id="translateBtn" onclick="translateMsg()">🌐 ترجمة للعربي</button>')
+    +'<button class="danger" onclick="deleteMessage('+m.id+')">حذف الرسالة</button></div>'
+    +(showingTranslation&&hasTr
+      ?'<p class="muted">الترجمة العربية:</p><pre>'+esc(m.translated_text)+'</pre>'
+      :'<pre>'+esc(m.body_text||"(لا يوجد نص)")+'</pre>');
+}
+function toggleTranslation(){showingTranslation=!showingTranslation;renderDetail()}
+async function translateMsg(){
+  if(!currentMsg)return;
+  var btn=$("translateBtn");
+  if(btn){btn.disabled=true;btn.textContent="بيترجم…"}
+  try{
+    var d=await api("/api/messages/"+currentMsg.id+"/translate",{method:"POST",body:"{}"});
+    currentMsg.translated_text=d.translated_text;
+    showingTranslation=true;
+    renderDetail();
+    toast("اتترجمت ✅");
+  }catch(e){toast(e.message);renderDetail()}
+}
+
 function showViewKeep(name){
   if($("view-"+name).classList.contains("hidden"))showView(name);
 }
@@ -730,17 +917,24 @@ async function copyText(t){
   if(!t)return;
   try{await navigator.clipboard.writeText(t);toast("اتنسخ ✅")}catch(e){toast(t)}
 }
+function renderLatestAddr(){
+  ["currentAddr","latestAddrDash","latestAddrInbox"].forEach(function(id){
+    var el=$(id); if(el)el.textContent=currentAddr||"—";
+  });
+}
 async function generateAddr(){
   try{
     var d=await api("/api/addresses/generate",{method:"POST",body:"{}"});
-    currentAddr=d.address;$("currentAddr").textContent=currentAddr;loadAddresses();toast("اتولد عنوان جديد");
+    currentAddr=d.address;renderLatestAddr();
+    if(!$("view-addresses").classList.contains("hidden"))loadAddresses();
+    toast("اتولد عنوان جديد: "+currentAddr);
   }catch(e){toast(e.message)}
 }
 async function customAddr(){
   var name=$("customName").value.trim(); if(!name)return;
   try{
     var d=await api("/api/addresses",{method:"POST",body:JSON.stringify({address:name})});
-    currentAddr=d.address;$("currentAddr").textContent=currentAddr;loadAddresses();toast("اتعمل العنوان");
+    currentAddr=d.address;renderLatestAddr();loadAddresses();toast("اتعمل العنوان");
   }catch(e){toast(e.message)}
 }
 async function loadAddresses(){
@@ -976,18 +1170,22 @@ async function handleApi(request, env, url) {
     const recentStmt = isAdmin
       ? env.DB.prepare(
           `SELECT m.id, m.recipient, m.sender, m.subject, m.code, m.received_at, m.owner_id,
-                  u.username AS owner_username, substr(m.body_text,1,220) AS preview
+                  u.username AS owner_username, substr(m.body_text,1,2000) AS _body, substr(m.body_text,1,600) AS preview
            FROM messages m LEFT JOIN users u ON u.id=m.owner_id
            ORDER BY m.received_at DESC, m.id DESC LIMIT 5`
         )
       : env.DB.prepare(
           `SELECT m.id, m.recipient, m.sender, m.subject, m.code, m.received_at, m.owner_id,
-                  u.username AS owner_username, substr(m.body_text,1,220) AS preview
+                  u.username AS owner_username, substr(m.body_text,1,2000) AS _body, substr(m.body_text,1,600) AS preview
            FROM messages m LEFT JOIN users u ON u.id=m.owner_id
            WHERE m.owner_id=?1 ORDER BY m.received_at DESC, m.id DESC LIMIT 5`
         ).bind(user.id);
-    const recent = await recentStmt.all();
-    return json({ stats, recent: recent.results || [] });
+    const recentRows = (await recentStmt.all()).results || [];
+    for (const m of recentRows) await backfillCode(env, m);
+    const latestRow = await env.DB.prepare(
+      "SELECT address FROM addresses WHERE owner_id=?1 ORDER BY created_at DESC, last_used_at DESC LIMIT 1"
+    ).bind(user.id).first();
+    return json({ stats, recent: recentRows, latest_address: latestRow ? latestRow.address : "" });
   }
 
   // Addresses
@@ -1070,12 +1268,13 @@ async function handleApi(request, env, url) {
     }
     const sql =
       `SELECT m.id, m.recipient, m.sender, m.subject, m.code, m.received_at, m.owner_id,
-              u.username AS owner_username, substr(m.body_text,1,220) AS preview
+              u.username AS owner_username, substr(m.body_text,1,2000) AS _body, substr(m.body_text,1,600) AS preview
        FROM messages m LEFT JOIN users u ON u.id=m.owner_id
        ${where.length ? "WHERE " + where.join(" AND ") : ""}
        ORDER BY m.received_at DESC, m.id DESC LIMIT 100`;
     const rows = await env.DB.prepare(sql).bind(...binds).all();
     const messages = rows.results || [];
+    for (const m of messages) await backfillCode(env, m);
     const groups = {};
     for (const m of messages) {
       const key = m.owner_username || "unassigned";
@@ -1098,7 +1297,58 @@ async function handleApi(request, env, url) {
       await env.DB.prepare("DELETE FROM messages WHERE id=?1").bind(id).run();
       return json({ ok: true });
     }
+    message.body_text = cleanText(message.body_text);
+    await backfillCode(env, message);
     return json({ message });
+  }
+
+  // Translate a message to Arabic (MyMemory free API, cached in DB)
+  const translateMatch = url.pathname.match(/^\/api\/messages\/(\d+)\/translate$/);
+  if (translateMatch && request.method === "POST") {
+    const id = Number(translateMatch[1]);
+    const message = await env.DB.prepare("SELECT * FROM messages WHERE id=?1").bind(id).first();
+    if (!message || (!isAdmin && message.owner_id !== user.id)) {
+      return json({ error: "الرسالة مش موجودة" }, 404);
+    }
+    if (message.translated_text) {
+      return json({ ok: true, translated_text: message.translated_text, cached: true });
+    }
+    const source = cleanText(`${message.subject}\n\n${message.body_text || ""}`).slice(0, 8000);
+    if (!source) return json({ error: "مفيش نص يترجم في الرسالة دي" }, 400);
+    // Chunk on whitespace boundaries, ~450 chars per MyMemory request.
+    const chunks = [];
+    let rest = source;
+    while (rest.length > 450) {
+      let cut = rest.lastIndexOf("\n", 450);
+      if (cut < 200) cut = rest.lastIndexOf(" ", 450);
+      if (cut < 200) cut = 450;
+      chunks.push(rest.slice(0, cut));
+      rest = rest.slice(cut).trimStart();
+    }
+    if (rest) chunks.push(rest);
+    try {
+      const parts = [];
+      for (const chunk of chunks) {
+        const apiUrl = "https://api.mymemory.translated.net/get?q="
+          + encodeURIComponent(chunk) + "&langpair=en|ar";
+        const res = await fetch(apiUrl);
+        if (!res.ok) throw new Error("translate http " + res.status);
+        const data = await res.json();
+        const translated = data?.responseData?.translatedText;
+        if (!translated || String(data.responseStatus) !== "200") {
+          throw new Error("translate api error");
+        }
+        parts.push(cleanText(translated));
+      }
+      const translatedText = parts.join("\n\n");
+      try {
+        await env.DB.prepare("UPDATE messages SET translated_text=?1 WHERE id=?2")
+          .bind(translatedText, id).run();
+      } catch { /* return translation even if caching fails */ }
+      return json({ ok: true, translated_text: translatedText, cached: false });
+    } catch {
+      return json({ error: "الترجمة مش متاحة دلوقتي، حاول تاني بعد شوية" }, 502);
+    }
   }
 
   // Users (admin only)
