@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS messages (
   body_text TEXT NOT NULL DEFAULT '',
   body_html TEXT NOT NULL DEFAULT '',
   code TEXT NOT NULL DEFAULT '',
+  translated_text TEXT NOT NULL DEFAULT '',
   received_at INTEGER NOT NULL,
   owner_id INTEGER                          -- NULL = unassigned
 );
