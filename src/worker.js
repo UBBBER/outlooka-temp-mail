@@ -2089,10 +2089,22 @@ async function handleApi(request, env, url) {
         const candidates = [];
         let blocked = 0, checked = 0, attempts = 0;
         const tried = new Set();
-        while (candidates.length < count && attempts < count * 4 && checked < 40) {
+        // Valid numbers cluster near the base (sequential ranges), so probe
+        // nearby offsets first (shuffled), then widen. Still varies last digits.
+        const offsets = [];
+        for (let d = 1; d <= 80; d++) { offsets.push(d, -d); }
+        for (let i = offsets.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [offsets[i], offsets[j]] = [offsets[j], offsets[i]]; }
+        let offsetIdx = 0;
+        while (candidates.length < count && attempts < count * 6 && checked < 40) {
           attempts++;
-          const suffix = String(Math.floor(Math.random() * 1000)).padStart(3, "0");
-          const number = prefix + suffix;
+          let number;
+          if (offsetIdx < offsets.length) {
+            number = String(BigInt(base) + BigInt(offsets[offsetIdx++])).padStart(base.length, "0");
+            if (number.length !== base.length || !number.startsWith(prefix.slice(0, -1))) continue;
+          } else {
+            const suffix = String(Math.floor(Math.random() * 1000)).padStart(3, "0");
+            number = prefix + suffix;
+          }
           if (tried.has(number) || skip.has(number) || number === base) continue;
           tried.add(number);
           const known = await smsCacheGet(env, `check:${slug}:${number}`, 24 * 3600_000);
