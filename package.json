@@ -1,0 +1,1 @@
+{"devDependencies":{"wrangler":"latest"},"name":"outlooka-temp-mail","private":true,"scripts":{"db:create":"wrangler d1 create outlooka-temp-mail","db:schema":"wrangler d1 execute outlooka-temp-mail --remote --file=schema.sql","deploy":"wrangler deploy","dev":"wrangler dev"},"type":"module"}
