@@ -44,3 +44,30 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_time
   ON messages(recipient, received_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS saved_numbers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id INTEGER NOT NULL,
+  number TEXT NOT NULL,
+  country_slug TEXT NOT NULL,
+  country_name TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'saved',     -- 'saved' | 'used' | 'blocked'
+  block_reason TEXT NOT NULL DEFAULT '',
+  last_seen_count INTEGER NOT NULL DEFAULT 0,
+  last_message_at_text TEXT NOT NULL DEFAULT '',
+  latest_code TEXT NOT NULL DEFAULT '',
+  last_hash TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(owner_id, country_slug, number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_numbers_owner_status
+  ON saved_numbers(owner_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS number_checks (
+  cache_key TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL
+);
