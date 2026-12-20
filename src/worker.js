@@ -537,6 +537,7 @@ const UI = `<!doctype html>
 <meta name="apple-mobile-web-app-title" content="RDB">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="icon" type="image/png" href="/icon-192.png">
+<style>
 html[data-theme="green"][data-mode="dark"]{--bg:#07110d;--sidebar:#0a1a12;--surface:#0c1d15;--msg:#0a1811;--input:#06110c;--border:#1b4a34;--border2:#27634a;--text:#eafff3;--textSoft:#d8ffea;--muted:#9fc7b2;--accent:#20e38a;--onAccent:#032114;--soft:#123626;--grad:#0c2a1b}
 html[data-theme="blue"][data-mode="dark"]{--bg:#060d16;--sidebar:#0a1624;--surface:#0c1c2e;--msg:#0a1826;--input:#050e18;--border:#1c3d5c;--border2:#2a5a86;--text:#e8f4ff;--textSoft:#d3e9ff;--muted:#9dbfd9;--accent:#38bdf8;--onAccent:#03263a;--soft:#12344d;--grad:#0c2a44}
 html[data-theme="purple"][data-mode="dark"]{--bg:#0e0818;--sidebar:#180f2c;--surface:#1d1236;--msg:#170f2c;--input:#0c0616;--border:#3b2766;--border2:#553a8f;--text:#f2eaff;--textSoft:#e4d8ff;--muted:#bfa9dd;--accent:#a78bfa;--onAccent:#210a4a;--soft:#2c1c52;--grad:#2a1850}
@@ -549,6 +550,7 @@ html[data-theme="amber"][data-mode="light"]{--bg:#fbf5e6;--sidebar:#f6ecd2;--sur
 html[data-theme="rose"][data-mode="light"]{--bg:#fbf0f2;--sidebar:#f7e0e5;--surface:#ffffff;--msg:#fffbfc;--input:#ffffff;--border:#f0c6cf;--border2:#e29dab;--text:#420a16;--textSoft:#5c1220;--muted:#96606d;--accent:#e11d48;--onAccent:#ffffff;--soft:#fadde3;--grad:#f9d3dc}
 :root{--dangerBg:#3a1414;--dangerText:#ffb4b4;--dangerBorder:#7a2b2b}
 html[data-mode="light"]{--dangerBg:#fdecec;--dangerText:#b42318;--dangerBorder:#f0b4ae}
+</style>
 <script>
 (function(){try{
 var t=localStorage.getItem("rdb-theme"),m=localStorage.getItem("rdb-mode");
