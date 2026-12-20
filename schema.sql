@@ -1,7 +1,32 @@
+-- Outlooka Temp Mail v2 schema.
+-- The worker also auto-migrates on startup (creates these tables and adds
+-- owner_id to pre-v2 addresses/messages), so running this file is optional
+-- for existing databases; it documents the full current shape.
+
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  iterations INTEGER NOT NULL,
+  role TEXT NOT NULL DEFAULT 'user',        -- 'admin' | 'user'
+  quota INTEGER NOT NULL DEFAULT 50,        -- max addresses; -1 for admin
+  disabled INTEGER NOT NULL DEFAULT 0,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS addresses (
   address TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
-  last_used_at INTEGER NOT NULL
+  last_used_at INTEGER NOT NULL,
+  owner_id INTEGER                          -- NULL = unassigned (legacy/unknown)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -12,7 +37,8 @@ CREATE TABLE IF NOT EXISTS messages (
   body_text TEXT NOT NULL DEFAULT '',
   body_html TEXT NOT NULL DEFAULT '',
   code TEXT NOT NULL DEFAULT '',
-  received_at INTEGER NOT NULL
+  received_at INTEGER NOT NULL,
+  owner_id INTEGER                          -- NULL = unassigned
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_time
