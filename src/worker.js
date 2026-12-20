@@ -483,9 +483,9 @@ const ICON_192_B64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAD7klEQVR42u
 const ICON_512_B64 = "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";
 
 const MANIFEST = {
-  name: "بريد outlooka.shop المؤقت",
-  short_name: "بريد outlooka",
-  description: "صندوق بريد مؤقت خاص بعناوين outlooka.shop",
+  name: "RDB Mail",
+  short_name: "RDB",
+  description: "RDB — صندوق بريد مؤقت خاص",
   lang: "ar",
   dir: "rtl",
   start_url: "/",
@@ -501,7 +501,7 @@ const MANIFEST = {
 };
 
 const SERVICE_WORKER = `
-const CACHE = "outlooka-mail-v2";
+const CACHE = "rdb-mail-v3";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -528,13 +528,13 @@ self.addEventListener("fetch", (e) => {
 const UI = `<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>بريد outlooka.shop المؤقت</title>
+<title>RDB Mail</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#07110d">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="بريد outlooka">
+<meta name="apple-mobile-web-app-title" content="RDB">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <style>
@@ -593,7 +593,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
 
 <section id="loginView" class="loginWrap hidden">
   <div class="muted">⚡ بريدك المؤقت الخاص</div>
-  <h1>outlooka.shop</h1>
+  <h1>RDB</h1>
   <div class="card">
     <h2 style="margin-top:0">تسجيل الدخول</h2>
     <input id="loginUser" placeholder="اسم المستخدم" autocomplete="username" dir="ltr" style="text-align:left">
@@ -606,7 +606,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px 6px;border-top:1px 
 
 <div id="appView" class="layout hidden">
   <aside class="sidebar">
-    <div><div class="brand">⚡ outlooka</div><div class="brandSub">بريد مؤقت خاص</div></div>
+    <div><div class="brand">⚡ RDB</div><div class="brandSub">RDB Mail — بريد مؤقت خاص</div></div>
     <button class="navBtn" data-view="dashboard" onclick="showView('dashboard')">📊 لوحة التحكم</button>
     <button class="navBtn" data-view="inbox" onclick="showView('inbox')">📥 صندوق البريد</button>
     <button class="navBtn" data-view="addresses" onclick="showView('addresses')">✉️ عناويني</button>
@@ -750,7 +750,7 @@ function codeChipHtml(code){
   if(!code)return "";
   return '<div class="codeChip"><span class="muted">كود التحقق</span>'
     +'<span class="codeNum">'+esc(code)+'</span>'
-    +'<button onclick="copyCode(event,\''+esc(code)+'\')">📋 نسخ الكود</button></div>';
+    +'<button data-code="'+esc(code)+'" onclick="copyCode(event,this.dataset.code)">📋 نسخ الكود</button></div>';
 }
 function msgHtml(m,showOwner,isNewest){
   return '<article class="msg'+(isNewest?" newest":"")+'" onclick="openMessage('+m.id+')">'
