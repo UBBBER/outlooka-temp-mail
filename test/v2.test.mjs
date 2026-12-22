@@ -529,6 +529,10 @@ let bobMsgId;
     && ui.text.includes('data-filter="code"') && ui.text.includes("startWaiting")
     && ui.text.includes("labelAddr") && ui.text.includes("toggleMailSound")
     && ui.text.includes("env(safe-area-inset-bottom)"));
+  check("UI: logout reachable on mobile (settings account card + topbar account btn)",
+    ui.text.includes('id="settingsWhoami"') && ui.text.includes("logoutBtn")
+    && ui.text.includes('id="acctBtn"')
+    && (ui.text.match(/onclick="doLogout\(\)"/g) || []).length >= 2);
   check("UI: security headers", (ui.headers.get("x-frame-options") || "") === "DENY"
     && (ui.headers.get("content-security-policy") || "").includes("frame-ancestors 'none'"));
   const manifest = await call(envR, "/manifest.webmanifest");
