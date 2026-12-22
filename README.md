@@ -22,6 +22,12 @@ Private Arabic temp-mail inbox for `outlooka.shop`, built as one Cloudflare Work
   reset password / quota / delete — deleting a user keeps their mail as
   unassigned), and settings (change password; admin toggles the Gmail
   forward copy, stored in D1). Inbox auto-refreshes every 10 seconds.
+- **Web Push notifications**: per-user, per-device subscriptions; a new
+  message notifies only the address owner, even with the site closed.
+  Notification shows sender + recipient; the verification code is included
+  only if the user opts in (off by default, lock-screen privacy). Tapping
+  opens that message. Dead subscriptions (404/410) are cleaned up.
+  iPhone: add to Home Screen first, open from the icon, enable in Settings.
 - **PWA**: installable on iPhone (Safari → Share → Add to Home Screen) and
   Android (install prompt/button). Serves `/manifest.webmanifest`, icons and
   `/sw.js` (app-shell cache, API always network).
@@ -35,6 +41,13 @@ Private Arabic temp-mail inbox for `outlooka.shop`, built as one Cloudflare Work
   `owner_id` columns to existing `addresses`/`messages` on startup, so v1
   data keeps working (as unassigned, visible to admin).
 
+- **Numbers (أرقام)**: browse receive-sms.cc countries/numbers, generate
+  numbers by varying the last 3 digits of a base number (invalid ones are
+  auto-blocked), save/label/mark used/block per user, view SMS with big
+  copyable codes (4/6/8 digits), Arabic translation, new-message sound +
+  toast. Server-side fetching is cached (countries 6h, browse 10m,
+  messages 30s, validity checks 24h) and capped to limit site load.
+
 ## Deploy
 1. `npm install`
 2. `npx wrangler login`
@@ -44,9 +57,24 @@ Private Arabic temp-mail inbox for `outlooka.shop`, built as one Cloudflare Work
 5. Set secrets:
    - `npx wrangler secret put ADMIN_PASSWORD`
    - `npx wrangler secret put SESSION_SECRET`
+   - Web Push (notifications): **no VAPID secrets needed.** On first use
+     (first `/api/push/config` or first notification) the worker generates
+     its own VAPID key pair and stores it in the `worker_secrets` D1 table
+     (created automatically, never exposed through any API; only the public
+     key is returned to browsers). This is the normal path for browser-based
+     deploys (GitHub + Workers Builds), where the private key would
+     otherwise have to be pasted into a dashboard.
+     Optional override: set `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` /
+     `VAPID_SUBJECT` secrets (generate with `node scripts/gen-vapid.mjs`);
+     env secrets take priority over the stored pair. Never commit the
+     private key. Changing the effective keys later (setting/removing env
+     secrets, or deleting the `vapid_keys` row) invalidates all existing
+     subscriptions — users just re-enable notifications.
 6. `npm run deploy`
 7. In Cloudflare Dashboard for `outlooka.shop`: Email → Email Routing → enable it (this replaces the Hostinger MX records with Cloudflare MX), verify the Gmail destination if forwarding, then Routing rules → Catch-all → Send to a Worker → `outlooka-temp-mail`.
-8. Optionally attach a custom hostname such as `mail.outlooka.shop` to the Worker.
+8. Attach the custom hostname `mail.outlooka.shop` to the Worker.
+   `workers_dev = false` in wrangler.toml keeps the workers.dev subdomain
+   closed so the site is reachable only on the custom domain.
 
 ## Tests
 `node test/v2.test.mjs` — local harness with an in-memory SQLite-backed D1

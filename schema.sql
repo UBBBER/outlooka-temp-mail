@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS users (
   disabled INTEGER NOT NULL DEFAULT 0,
   failed_attempts INTEGER NOT NULL DEFAULT 0,
   locked_until INTEGER NOT NULL DEFAULT 0,
+  session_version INTEGER NOT NULL DEFAULT 0, -- bumped to kill old sessions
   created_at INTEGER NOT NULL
 );
 
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS addresses (
   address TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
   last_used_at INTEGER NOT NULL,
-  owner_id INTEGER                          -- NULL = unassigned (legacy/unknown)
+  owner_id INTEGER,                         -- NULL = unassigned (legacy/unknown)
+  label TEXT NOT NULL DEFAULT ''            -- service name set by owner
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -39,11 +41,15 @@ CREATE TABLE IF NOT EXISTS messages (
   code TEXT NOT NULL DEFAULT '',
   translated_text TEXT NOT NULL DEFAULT '',
   received_at INTEGER NOT NULL,
-  owner_id INTEGER                          -- NULL = unassigned
+  owner_id INTEGER,                         -- NULL = unassigned
+  code_scan_done INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_time
   ON messages(recipient, received_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_owner_time
+  ON messages(owner_id, received_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_addresses_owner ON addresses(owner_id);
 
 CREATE TABLE IF NOT EXISTS saved_numbers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,4 +76,24 @@ CREATE TABLE IF NOT EXISTS number_checks (
   cache_key TEXT PRIMARY KEY,
   payload TEXT NOT NULL,
   fetched_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  show_code INTEGER NOT NULL DEFAULT 0,  -- show verification code in notification (opt-in)
+  created_at INTEGER NOT NULL,
+  last_ok_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_user ON push_subscriptions(user_id);
+
+-- Worker-only secrets (self-generated VAPID keys). Never exposed via any API.
+CREATE TABLE IF NOT EXISTS worker_secrets (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  created_at INTEGER NOT NULL
 );

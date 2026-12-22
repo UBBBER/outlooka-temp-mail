@@ -1,7 +1,9 @@
 name = "outlooka-temp-mail"
 main = "src/worker.js"
 compatibility_date = "2026-12-20"
-workers_dev = true
+# workers.dev subdomain OFF: site is only on the custom domain.
+# (Takes effect on next deploy; mail.outlooka.shop is unaffected.)
+workers_dev = false
 
 [[d1_databases]]
 binding = "DB"
