@@ -1171,6 +1171,8 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .genBtn{border-radius:999px;padding:10px 16px;white-space:nowrap}
 .waitBtn{border-radius:999px;padding:10px 12px;white-space:nowrap}
+.acctBtn{border-radius:999px;padding:10px 12px;white-space:nowrap;font-size:17px;line-height:1}
+.logoutBtn{width:100%;padding:15px;font-size:17px;border-radius:16px}
 .navIco{display:inline}
 .navBadge{background:#e11d48;color:#fff;border-radius:999px;font-size:11px;font-weight:900;
  padding:0 7px;margin-inline-start:5px;vertical-align:2px}
@@ -1367,6 +1369,7 @@ input,select{border-radius:16px;
       <button class="addrChip" id="topAddr" onclick="copyCurrentAddr()" title="اضغط للنسخ">—</button>
       <button class="secondary waitBtn" onclick="startWaiting()" title="انتظار كود للعنوان الحالي">⏳</button>
       <button class="genBtn" onclick="generateAddr()">🎲 توليد</button>
+      <button class="secondary acctBtn" id="acctBtn" onclick="showView('settings')" title="الحساب وتسجيل الخروج" aria-label="الحساب وتسجيل الخروج">👤</button>
     </header>
     <section id="view-dashboard" class="view">
       <h1>الرئيسية</h1>
@@ -1488,6 +1491,12 @@ input,select{border-radius:16px;
 
     <section id="view-settings" class="view hidden">
       <h1>الإعدادات</h1>
+      <div class="card">
+        <h2 style="margin-top:0">👤 الحساب</h2>
+        <p style="font-size:18px;margin:6px 0">أنت داخل دلوقتي باسم: <b id="settingsWhoami">—</b></p>
+        <p class="muted">عايز تغيّر المستخدم؟ سجّل خروج وبعدين ادخل باليوزر التاني.</p>
+        <button class="danger logoutBtn" onclick="doLogout()">🚪 تسجيل خروج</button>
+      </div>
       <div class="card">
         <h2 style="margin-top:0">🎨 المظهر</h2>
         <p class="muted">اختار لون من الخمسة، وبدّل بين الوضع الليلي والنهاري. اختيارك بيتحفظ على جهازك.</p>
@@ -1769,6 +1778,8 @@ function enterApp(){
   $("loginView").classList.add("hidden");
   $("appView").classList.remove("hidden");
   $("whoami").textContent="👤 "+me.username+(me.role==="admin"?" (أدمن)":"");
+  $("settingsWhoami").textContent=me.username+(me.role==="admin"?" (أدمن)":"");
+  $("acctBtn").title="الحساب: "+me.username+" — تسجيل الخروج من الإعدادات";
   if(me.role==="admin"){$("usersNav").classList.remove("hidden");$("userFilter").classList.remove("hidden");$("forwardRow").classList.remove("hidden")}
   renderInstall();renderMailSoundBtn();loadSeen();updateBadge();
   var startView="dashboard", startMsg=0;
