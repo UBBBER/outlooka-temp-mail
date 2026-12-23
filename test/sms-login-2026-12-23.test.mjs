@@ -43,5 +43,48 @@ check("login form inputs", lf.inputs.map((x) => x.name).join(",") === "_token,em
 const jsOnly = parseLoginForm(`<div id="app"></div><script src="/app.js"></script>`);
 check("js-only page has no password form", jsOnly.hasPassword === false && jsOnly.inputs.length === 0);
 
-console.log(`\n${passed} passed, ${failed} failed`);
+
+// --- login diagnostic + asms browse (2026-12-23 follow-up) ---
+import { parseLoginDiagnostic, parseAsmsNumbers, parseAsmsCountries, asmsIsoForSlug } from "../src/worker.js";
+
+const wrongPw = parseLoginDiagnostic(
+  `<html><head><title>Login - Receive SMS</title></head><body>
+   <div class="alert alert-danger">Invalid email or password for sms-login@outlooka.shop</div>
+   <form><input name="mail" value="sms-login@outlooka.shop"><input type="password" name="password" value="hunter2secret"></form></body></html>`,
+  ["sms-login@outlooka.shop", "hunter2secret"]);
+check("diag title", wrongPw.title === "Login - Receive SMS", JSON.stringify(wrongPw));
+check("diag error text", /Invalid email or password/.test(wrongPw.error), wrongPw.error);
+check("diag redacts email+password", !wrongPw.error.includes("outlooka") && !JSON.stringify(wrongPw).includes("hunter2secret"), JSON.stringify(wrongPw));
+check("diag no captcha", wrongPw.captcha === false);
+
+const captcha = parseLoginDiagnostic(
+  `<title>Just a moment</title><div class="g-recaptcha"></div><p>Please verify you are human</p>`);
+check("diag captcha flag", captcha.captcha === true, JSON.stringify(captcha));
+
+const jsonErr = parseLoginDiagnostic(JSON.stringify({ error: { message: "Account not verified, check your email" } }));
+check("diag json error", /not verified/.test(jsonErr.error), JSON.stringify(jsonErr));
+
+const longDiag = parseLoginDiagnostic(`<div class="error">${"x".repeat(1000)}</div>`);
+check("diag truncated", longDiag.error.length <= 240, String(longDiag.error.length));
+
+const asmsList = `
+<a href="/free-phone-numbers?country=fi">Finland 1,072</a>
+<a href="/free-phone-numbers?country=gb">United Kingdom 8,000</a>
+<a class="card" href="/number/3584573988497"><span>+3584573988497</span><span>Finland</span><span>43</span><span>10m ago</span></a>
+<a href="https://asms.ai/number/447916620645">+447916620645 United Kingdom 1,549 1h ago</a>
+<a href="/number/3584573988497">dup</a>`;
+const nums = parseAsmsNumbers(asmsList);
+check("asms numbers parsed+deduped", nums.length === 2, JSON.stringify(nums));
+check("asms finland number", nums[0].number === "3584573988497" && nums[0].country_slug === "Finland"
+  && nums[0].message_count === 43 && nums[0].last_message_at_text === "10 minutes ago" && nums[0].source === "asms", JSON.stringify(nums[0]));
+check("asms uk number", nums[1].country_slug === "UK" && nums[1].message_count === 1549
+  && nums[1].last_message_at_text === "1 hours ago", JSON.stringify(nums[1]));
+const countries = parseAsmsCountries(asmsList);
+check("asms countries from links", countries.length === 2 && countries[0].slug === "Finland"
+  && countries[0].iso === "fi" && countries[0].count === 1072 && countries[1].slug === "UK", JSON.stringify(countries));
+const derived = parseAsmsCountries(`<a href="/number/3584573988497">+3584573988497 Finland 43 10m ago</a>`);
+check("asms countries derived fallback", derived.length === 1 && derived[0].slug === "Finland" && derived[0].iso === "fi", JSON.stringify(derived));
+check("asms iso mapping", asmsIsoForSlug("Finland") === "fi" && asmsIsoForSlug("UK") === "gb" && asmsIsoForSlug("US") === "us" && asmsIsoForSlug("Nope") === "");
+
+console.log(`\nTOTAL ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
