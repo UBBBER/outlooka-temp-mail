@@ -751,6 +751,118 @@ export function parseAsmsMessages(html, now = Date.now()) {
   return messages;
 }
 
+
+// asms.ai browse source: countries + number lists are server-rendered at
+// /free-phone-numbers?country=<iso>&page=<n>, number inbox at /number/<n>.
+// Slugs stay compatible with saved_numbers / flagFor (Finland, UK, ...).
+export const ASMS_COUNTRIES = {
+  fi: { slug: "Finland", name: "Finland" }, gb: { slug: "UK", name: "United Kingdom" },
+  uk: { slug: "UK", name: "United Kingdom" }, nl: { slug: "Netherlands", name: "Netherlands" },
+  se: { slug: "Sweden", name: "Sweden" }, de: { slug: "Germany", name: "Germany" },
+  fr: { slug: "France", name: "France" }, be: { slug: "Belgium", name: "Belgium" },
+  ge: { slug: "Georgia", name: "Georgia" }, us: { slug: "US", name: "United States" },
+  ca: { slug: "Canada", name: "Canada" }, es: { slug: "Spain", name: "Spain" },
+  it: { slug: "Italy", name: "Italy" }, pl: { slug: "Poland", name: "Poland" },
+  dk: { slug: "Denmark", name: "Denmark" }, no: { slug: "Norway", name: "Norway" },
+  at: { slug: "Austria", name: "Austria" }, ch: { slug: "Switzerland", name: "Switzerland" },
+  pt: { slug: "Portugal", name: "Portugal" }, ie: { slug: "Ireland", name: "Ireland" },
+  cz: { slug: "Czech", name: "Czech" }, hu: { slug: "Hungary", name: "Hungary" },
+  ro: { slug: "Romania", name: "Romania" }, ua: { slug: "Ukraine", name: "Ukraine" },
+  ru: { slug: "Russia", name: "Russia" }, tr: { slug: "Turkey", name: "Turkey" },
+};
+const ASMS_SLUG_TO_ISO = Object.fromEntries(
+  Object.entries(ASMS_COUNTRIES).map(([iso, c]) => [c.slug.toLowerCase(), iso === "uk" ? "gb" : iso]));
+export function asmsIsoForSlug(slug) {
+  return ASMS_SLUG_TO_ISO[String(slug || "").toLowerCase()] || "";
+}
+export function parseAsmsNumbers(html) {
+  const out = []; const seen = new Set();
+  const re = /<a\b[^>]*href=["'](?:https?:\/\/asms\.ai)?\/number\/(\d{5,15})\/?["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const number = m[1];
+    if (seen.has(number)) continue;
+    seen.add(number);
+    const inner = stripTags(m[2]).replace(/\s+/g, " ").trim();
+    const time = (inner.match(/(\d+\s*(?:s|m|h|d|w)\s*ago|just now|\d+\s+(?:seconds?|minutes?|hours?|days?|weeks?)\s+ago)/i) || [])[1] || "";
+    const count = (inner.replace("+" + number, "").match(/([\d,]+)\s*(?:messages?|sms)?\s*(?:\d+\s*[smhdw]\s*ago|$)/i) || [])[1];
+    const nameMatch = inner.replace("+" + number, "").trim().match(/^([A-Za-z][A-Za-z ]*?)(?:\s+[\d,]+|\s+\d+\s*[smhdw]\s*ago|$)/);
+    const name = (nameMatch?.[1] || "").trim();
+    const known = Object.values(ASMS_COUNTRIES).find((c) => c.name.toLowerCase() === name.toLowerCase());
+    out.push({
+      number, country_slug: known?.slug || name.replace(/\s+/g, "") || "",
+      country_name: name || known?.name || "",
+      message_count: count ? Number(count.replaceAll(",", "")) : null,
+      last_message_at_text: time.replace(/^(\d+)\s*([smhdw])\s*ago$/i,
+        (_, n, u) => `${n} ${{ s: "seconds", m: "minutes", h: "hours", d: "days", w: "weeks" }[u.toLowerCase()]} ago`),
+      source: "asms",
+    });
+  }
+  return out;
+}
+export function parseAsmsCountries(html) {
+  const out = []; const seen = new Set();
+  const re = /href=["'][^"']*\/free-phone-numbers\?[^"']*country=([a-z]{2})[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const iso = m[1].toLowerCase();
+    const known = ASMS_COUNTRIES[iso];
+    if (!known || seen.has(known.slug)) continue;
+    seen.add(known.slug);
+    const inner = stripTags(m[2]).replace(/\s+/g, " ");
+    const count = (inner.match(/([\d,]+)\s*(?:numbers?)?\s*$/i) || [])[1];
+    out.push({ slug: known.slug, name: known.name, iso,
+      count: count ? Number(count.replaceAll(",", "")) : null, source: "asms" });
+  }
+  if (out.length) return out;
+  // Fallback: derive countries present on the first numbers page.
+  const bySlug = new Map();
+  for (const n of parseAsmsNumbers(html)) {
+    if (!n.country_slug) continue;
+    const cur = bySlug.get(n.country_slug) || { slug: n.country_slug, name: n.country_name || n.country_slug,
+      iso: asmsIsoForSlug(n.country_slug), count: 0, source: "asms" };
+    cur.count++; bySlug.set(n.country_slug, cur);
+  }
+  return [...bySlug.values()];
+}
+
+// Safe diagnostic from a login POST response: page title + visible
+// error/alert text (or JSON error), secrets redacted, hard-truncated.
+// Tells apart wrong password vs captcha vs extra verification.
+export function parseLoginDiagnostic(body, secrets = []) {
+  let text = String(body || "").slice(0, 500_000);
+  const redact = (v) => {
+    let out = cleanText(v).replace(/\s+/g, " ").trim();
+    for (const secret of secrets) {
+      if (secret && String(secret).length >= 4) out = out.split(String(secret)).join("[redacted]");
+    }
+    return out.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[email]").slice(0, 240);
+  };
+  const diag = { title: "", error: "", captcha: /recaptcha|hcaptcha|turnstile|captcha/i.test(text) };
+  const title = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (title) diag.title = redact(stripTags(title[1])).slice(0, 120);
+  try {
+    const data = JSON.parse(text);
+    const msg = data?.error?.message || data?.error || data?.message || data?.detail;
+    if (typeof msg === "string" && msg) { diag.error = redact(msg); return diag; }
+  } catch { /* HTML page */ }
+  const candidates = [];
+  const alertRe = /<(?:div|p|span|li)[^>]*(?:role=["']alert["']|class=["'][^"']*(?:alert|error|invalid|danger|warning|notice|toast)[^"']*["'])[^>]*>([\s\S]*?)<\/(?:div|p|span|li)>/gi;
+  let m;
+  while ((m = alertRe.exec(text))) {
+    const t = redact(stripTags(m[1]));
+    if (t.length >= 4) candidates.push(t);
+  }
+  if (!candidates.length) {
+    const plain = stripTags(text);
+    const hit = plain.split("\n").map((l) => l.trim()).find((l) =>
+      /invalid|incorrect|wrong password|credentials|captcha|too many|verify your|verification required|blocked|not verified|activate|check your email/i.test(l) && l.length < 300);
+    if (hit) candidates.push(redact(hit));
+  }
+  diag.error = [...new Set(candidates)].join(" | ").slice(0, 240);
+  return diag;
+}
+
 async function smsCacheGet(env, key, maxAgeMs) {
   try {
     const row = await env.DB.prepare("SELECT payload, fetched_at FROM number_checks WHERE cache_key=?1").bind(key).first();
@@ -858,8 +970,14 @@ async function smsLogin(env) {
       cookieHeaderFrom(res, jar);
       const loc = res.headers.get("location");
       debug.steps.push(`${method} ${new URL(current).pathname} -> ${res.status}${loc ? " loc=" + loc.slice(0, 80) : ""} cookies=${jar.size}`);
-      await res.text().catch(() => "");
-      if (!loc || res.status < 300 || res.status >= 400) return res.status;
+      const bodyText = (await res.text().catch(() => "")).slice(0, 500_000);
+      if (!loc || res.status < 300 || res.status >= 400) {
+        const diag = parseLoginDiagnostic(bodyText, [account.email, account.password]);
+        if (diag.title || diag.error || diag.captcha) {
+          debug.post_diag = { path: new URL(current).pathname, status: res.status, ...diag };
+        }
+        return res.status;
+      }
       current = new URL(loc, SMS_BASE).toString();
       if (new URL(current).hostname !== "receive-sms.cc" && !new URL(current).hostname.endsWith(".receive-sms.cc")) return res.status;
       method = "GET"; payload = null;
@@ -955,24 +1073,42 @@ async function fetchSmsSite(path, env = null, cookieOverride = null) {
   return { status: res.status, html };
 }
 
+async function fetchAsmsPage(path) {
+  const res = await fetch("https://asms.ai" + path, {
+    signal: AbortSignal.timeout(15000),
+    headers: { "user-agent": SMS_UA, "accept": "text/html", "accept-language": "en-US,en;q=0.9" },
+    redirect: "follow",
+  });
+  const finalHost = new URL(res.url).hostname;
+  if (finalHost !== "asms.ai" && !finalHost.endsWith(".asms.ai")) {
+    throw Object.assign(new Error("موقع الأرقام البديل حوّل الطلب لمكان غير متوقع"), { status: 502 });
+  }
+  return { status: res.status, html: (await res.text()).slice(0, 2_000_000) };
+}
 async function fetchAsmsMessages(number) {
   try {
-    const res = await fetch(`https://asms.ai/number/${number}`, {
-      signal: AbortSignal.timeout(15000),
-      headers: { "user-agent": SMS_UA, "accept": "text/html", "accept-language": "en-US,en;q=0.9" },
-      redirect: "follow",
-    });
-    if (res.status === 404) return null;
-    const html = (await res.text()).slice(0, 2_000_000);
+    const { status, html } = await fetchAsmsPage(`/number/${number}`);
+    if (status === 404) return null;
     const messages = parseAsmsMessages(html);
     return messages.length ? messages : null;
   } catch { return null; }
 }
 
-async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000) {
-  const key = `messages:v2:${slug}:${number}:${page}`;
+async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, source = "") {
+  const key = `messages:v2:${source || "auto"}:${slug}:${number}:${page}`;
   const cached = await smsCacheGet(env, key, maxAgeMs);
   if (cached) return cached;
+  if (source === "asms" && page === 1) {
+    // Opened from the asms browse list: read its inbox directly, no
+    // receive-sms.cc round-trip and no login needed.
+    const messages = await fetchAsmsMessages(number);
+    const result = messages
+      ? { valid: true, messages, source: "asms" }
+      : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على مصدر الأرقام المقروءة" };
+    await smsCacheSet(env, key, result);
+    await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid, notFound: !!result.notFound });
+    return result;
+  }
   const path = page > 1
     ? `/${slug}-Phone-Number/${number}_${page}.html`
     : `/${slug}-Phone-Number/${number}`;
@@ -989,7 +1125,12 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000) {
   }
   let result;
   if (isNumberNotFound(html, status)) {
-    result = { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على الموقع" };
+    // Not on receive-sms.cc may still be live on asms (saved asms numbers
+    // reopen without a source tag): try it before declaring 404/blocking.
+    const fallback = page === 1 ? await fetchAsmsMessages(number) : null;
+    result = fallback
+      ? { valid: true, messages: fallback, source: "asms" }
+      : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على الموقع" };
   } else if (isGatedMessages(messages)) {
     // Still gated (no saved account yet, or login failed): fall back to
     // the same public pool on asms.ai so codes stay readable.
@@ -1686,6 +1827,11 @@ input,select{border-radius:16px;
         <button class="secondary small numTab" data-numtab="saved" onclick="showNumTab('saved')">⭐ المحفوظة</button>
         <button class="secondary small numTab" data-numtab="blocked" onclick="showNumTab('blocked')">🚫 المحظورة</button>
         <button class="secondary small" id="soundBtn" onclick="toggleSound()">🔔 الصوت شغال</button>
+      </div>
+      <div class="row" style="margin-bottom:6px">
+        <button class="secondary small numSource" data-source="asms" onclick="setNumSource('asms')">✅ أرقام مقروءة</button>
+        <button class="secondary small numSource" data-source="receive" onclick="setNumSource('receive')">المصدر القديم</button>
+        <span class="muted" id="numSourceNote"></span>
       </div>
       <p class="muted" id="numbersStatus"></p>
       <div id="recentNumbers"></div>
@@ -2507,7 +2653,7 @@ async function testPush(){
 try{pushShowCode=localStorage.getItem("rdb-push-show-code")==="1"}catch(e){}
 
 // ---------- Numbers UI ----------
-var numState={tab:"browse",countries:[],browseSlug:"",browseName:"",browsePage:1,candidates:[],saved:[],blocked:[],current:null,messages:[],msgTimer:null,pollTimer:null,audio:null,translations:{}};
+var numState={tab:"browse",source:"asms",countries:[],browseSlug:"",browseName:"",browsePage:1,candidates:[],saved:[],blocked:[],current:null,messages:[],msgTimer:null,pollTimer:null,audio:null,translations:{}};
 function soundOn(){try{return localStorage.getItem("rdb-num-sound")!=="0"}catch(e){return true}}
 function renderSoundBtn(){var b=$("soundBtn");if(b)b.textContent=soundOn()?"🔔 الصوت شغال":"🔕 الصوت مقفول"}
 function toggleSound(){try{localStorage.setItem("rdb-num-sound",soundOn()?"0":"1")}catch(e){}renderSoundBtn();if(soundOn())beep()}
@@ -2553,10 +2699,22 @@ async function loadNumbers(){
     },20000);
   }
 }
+function renderNumSource(){
+  document.querySelectorAll(".numSource").forEach(function(b){
+    b.classList.toggle("active",b.getAttribute("data-source")===numState.source)});
+  $("numSourceNote").textContent=numState.source==="asms"
+    ?"رسائلها بتتقرأ على طول من غير حساب":"رسائلها ممكن تكون محجوبة لحد تسجيل الدخول";
+}
+function setNumSource(source){
+  if(numState.source===source)return;
+  numState.source=source;numState.countries=[];renderNumSource();
+  backToCountries();loadCountries();
+}
 async function loadCountries(){
+  renderNumSource();
   numStatus("بيجيب البلاد…");
   try{
-    var d=await api("/api/numbers/countries");
+    var d=await api("/api/numbers/countries?source="+numState.source);
     numState.countries=d.countries||[];renderCountries();numStatus("");
   }catch(e){numStatus(e.message);toast(e.message)}
 }
@@ -2581,9 +2739,9 @@ async function browseCountry(slug,name,page){
   $("browsePageLabel").textContent="صفحة "+numState.browsePage;
   $("browseNumbers").innerHTML='<p class="muted">بيجيب الأرقام…</p>';
   try{
-    var d=await api("/api/numbers/browse?slug="+encodeURIComponent(slug)+"&page="+numState.browsePage);
+    var d=await api("/api/numbers/browse?slug="+encodeURIComponent(slug)+"&page="+numState.browsePage+"&source="+numState.source);
     $("browseNumbers").innerHTML=d.numbers.length?d.numbers.map(function(n){
-      return numberCardHtml({number:n.number,country_slug:slug,country_name:numState.browseName,
+      return numberCardHtml({number:n.number,country_slug:slug,country_name:numState.browseName,source:n.source||numState.source,
         last_message_at_text:n.last_message_at_text,message_count:n.message_count});
     }).join(""):'<p class="muted">مفيش أرقام في الصفحة دي.</p>';
   }catch(e){$("browseNumbers").innerHTML='<p class="muted">'+esc(e.message)+'</p>'}
@@ -2603,7 +2761,7 @@ function numberCardHtml(n){
   var label=(rec&&rec.label)||n.label||"";
   var code=(rec&&rec.latest_code)||n.latest_code||"";
   var hasNew=!!(rec&&rec._hasNew);
-  var attrs=' data-number="'+esc(n.number)+'" data-slug="'+esc(n.country_slug)+'" data-name="'+esc(n.country_name||"")+'" data-id="'+(rec?rec.id:"")+'"';
+  var attrs=' data-number="'+esc(n.number)+'" data-slug="'+esc(n.country_slug)+'" data-name="'+esc(n.country_name||"")+'" data-source="'+esc(n.source||"")+'" data-id="'+(rec?rec.id:"")+'"';
   return '<article class="numCard'+(hasNew?" hasNew":"")+'">'
     +'<div class="row" style="justify-content:space-between"><span>'+flagFor(n.country_slug)+' '+esc(n.country_name||n.country_slug)+'</span>'
     +(hasNew?'<span class="newPill">رسالة جديدة</span>':"")
@@ -2616,7 +2774,7 @@ function numberCardHtml(n){
     +(n.message_count!=null?" · "+n.message_count+" رسالة":"")+'</div>'
     +codeChipHtml(code)
     +'<div class="row" style="margin-top:10px">'
-    +'<button class="small"'+attrs+' onclick="openNumber(this.dataset.number,this.dataset.slug,this.dataset.name)">فتح الرسائل</button>'
+    +'<button class="small"'+attrs+' onclick="openNumber(this.dataset.number,this.dataset.slug,this.dataset.name,this.dataset.source)">فتح الرسائل</button>'
     +'<button class="secondary small" data-number="'+esc(n.number)+'" onclick="copyText(this.dataset.number)">📋 نسخ الرقم</button>'
     +(status!=="blocked"
       ?'<button class="secondary small"'+attrs+' onclick="saveNumber(this.dataset)">'+(rec?"تسمية":"حفظ / تسمية")+'</button>'
@@ -2699,9 +2857,9 @@ function recentNumbersKey(){return "rdb-recent-numbers-"+(me?me.id:"0")}
 function recentNumbersList(){
   try{return JSON.parse(localStorage.getItem(recentNumbersKey())||"[]")}catch(e){return[]}
 }
-function pushRecentNumber(number,slug,name){
+function pushRecentNumber(number,slug,name,source){
   var list=recentNumbersList().filter(function(r){return !(r.number===number&&r.slug===slug)});
-  list.unshift({number:number,slug:slug,name:name||slug});
+  list.unshift({number:number,slug:slug,name:name||slug,source:source||""});
   try{localStorage.setItem(recentNumbersKey(),JSON.stringify(list.slice(0,8)))}catch(e){}
   renderRecentNumbers();
 }
@@ -2710,14 +2868,14 @@ function renderRecentNumbers(){
   var list=recentNumbersList();
   el.innerHTML=list.length?'<div class="row" style="margin:8px 0"><span class="muted">آخر أرقام فتحتها:</span>'
     +list.map(function(r){
-      return '<button class="secondary small" data-number="'+esc(r.number)+'" data-slug="'+esc(r.slug)+'" data-name="'+esc(r.name)+'" onclick="openNumber(this.dataset.number,this.dataset.slug,this.dataset.name)">'+flagFor(r.slug)+' <span class="ltr">+'+esc(r.number)+'</span></button>';
+      return '<button class="secondary small" data-number="'+esc(r.number)+'" data-slug="'+esc(r.slug)+'" data-name="'+esc(r.name)+'" data-source="'+esc(r.source||"")+'" onclick="openNumber(this.dataset.number,this.dataset.slug,this.dataset.name,this.dataset.source)">'+flagFor(r.slug)+' <span class="ltr">+'+esc(r.number)+'</span></button>';
     }).join("")+'</div>':"";
 }
-async function openNumber(number,slug,name){
-  numState.current={number:number,slug:slug,name:name||slug,page:1};
+async function openNumber(number,slug,name,source){
+  numState.current={number:number,slug:slug,name:name||slug,page:1,source:source||""};
   openSheet('<p class="muted" style="padding:26px 0;text-align:center">بيجيب رسائل الرقم…</p>');
   numState.translations={};
-  pushRecentNumber(number,slug,name);
+  pushRecentNumber(number,slug,name,source);
   var rec=savedRecordFor(number,slug);
   if(rec)rec._hasNew=false;
   renderSavedNumbers();
@@ -2734,7 +2892,8 @@ async function loadNumberMessages(quiet){
   if(!quiet&&!numState.messages.length)box.innerHTML='<p class="muted">بيجيب رسائل +'+esc(cur.number)+'…</p>';
   try{
     var d=await api("/api/numbers/messages?slug="+encodeURIComponent(cur.slug)
-      +"&number="+encodeURIComponent(cur.number)+"&page="+cur.page);
+      +"&number="+encodeURIComponent(cur.number)+"&page="+cur.page
+      +(cur.source?"&source="+encodeURIComponent(cur.source):""));
     var prevFirst=numState.messages.length?numState.messages[0].text+"|"+numState.messages[0].sender:"";
     numState.messages=d.messages||[];
     var first=numState.messages.length?numState.messages[0].text+"|"+numState.messages[0].sender:"";
@@ -3204,28 +3363,45 @@ async function handleApi(request, env, url) {
       }
 
       if (url.pathname === "/api/numbers/countries" && request.method === "GET") {
-        const cached = await smsCacheGet(env, "countries", 6 * 3600_000);
-        if (cached) return json({ countries: cached, cached: true });
-        const { html } = await fetchSmsSite("/Countries/", env);
-        const countries = parseCountries(html);
+        const source = url.searchParams.get("source") === "asms" ? "asms" : "receive";
+        const cacheKey = source === "asms" ? "countries:asms" : "countries";
+        const cached = await smsCacheGet(env, cacheKey, 6 * 3600_000);
+        if (cached) return json({ countries: cached, cached: true, source });
+        const { html } = source === "asms"
+          ? await fetchAsmsPage("/free-phone-numbers")
+          : await fetchSmsSite("/Countries/", env);
+        const countries = source === "asms" ? parseAsmsCountries(html) : parseCountries(html);
         if (!countries.length) return json({ error: "مش قادر أقرأ قائمة البلاد، يمكن شكل الموقع اتغير" }, 502);
-        await smsCacheSet(env, "countries", countries);
-        return json({ countries, cached: false });
+        await smsCacheSet(env, cacheKey, countries);
+        return json({ countries, cached: false, source });
       }
 
       if (url.pathname === "/api/numbers/browse" && request.method === "GET") {
         const slug = validSlug(url.searchParams.get("slug"));
         const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
         if (!slug) return json({ error: "بلد غير صحيحة" }, 400);
-        const key = `browse:${slug}:${page}`;
+        const source = url.searchParams.get("source") === "asms" ? "asms" : "receive";
+        const key = `browse:${source}:${slug}:${page}`;
         const cached = await smsCacheGet(env, key, 10 * 60_000);
-        if (cached) return json({ numbers: cached, cached: true });
-        const path = page > 1 ? `/${slug}-Phone-Number/Page/${page}` : `/${slug}-Phone-Number/`;
-        const { status, html } = await fetchSmsSite(path, env);
-        if (isNumberNotFound(html, status)) return json({ error: "البلد أو الصفحة دي مش موجودة" }, 404);
-        const numbers = parseCountryNumbers(html, slug);
+        if (cached) return json({ numbers: cached, cached: true, source });
+        let numbers;
+        if (source === "asms") {
+          const iso = asmsIsoForSlug(slug);
+          if (!iso) return json({ error: "البلد دي مش متاحة في مصدر الأرقام المقروءة" }, 404);
+          const { status, html } = await fetchAsmsPage(`/free-phone-numbers?country=${iso}&page=${page}`);
+          if (status === 404) return json({ error: "البلد أو الصفحة دي مش موجودة" }, 404);
+          numbers = parseAsmsNumbers(html).map((n) => ({
+            ...n, country_slug: slug,
+            country_name: n.country_name || ASMS_COUNTRIES[iso].name,
+          }));
+        } else {
+          const path = page > 1 ? `/${slug}-Phone-Number/Page/${page}` : `/${slug}-Phone-Number/`;
+          const { status, html } = await fetchSmsSite(path, env);
+          if (isNumberNotFound(html, status)) return json({ error: "البلد أو الصفحة دي مش موجودة" }, 404);
+          numbers = parseCountryNumbers(html, slug);
+        }
         await smsCacheSet(env, key, numbers);
-        return json({ numbers, cached: false });
+        return json({ numbers, cached: false, source });
       }
 
       if (url.pathname === "/api/numbers/messages" && request.method === "GET") {
@@ -3233,7 +3409,8 @@ async function handleApi(request, env, url) {
         const number = validPhoneNumber(url.searchParams.get("number"));
         const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
         if (!slug || !number) return json({ error: "رقم أو بلد غير صحيحة" }, 400);
-        const result = await fetchNumberPage(env, slug, number, page, 30_000);
+        const source = url.searchParams.get("source") === "asms" ? "asms" : "";
+        const result = await fetchNumberPage(env, slug, number, page, 30_000, source);
         if (!result.valid) {
           // Mark only the caller's saved copy blocked, and only on a
           // confirmed 404 (not a parse failure / site change).
@@ -3244,7 +3421,7 @@ async function handleApi(request, env, url) {
           }
           return json({ error: result.error || "الرقم ده مش موجود على الموقع" }, 404);
         }
-        return json({ messages: result.messages, page });
+        return json({ messages: result.messages, page, source: result.source || "receive" });
       }
 
       if (url.pathname === "/api/numbers/generate" && request.method === "POST") {
