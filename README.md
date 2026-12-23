@@ -47,6 +47,13 @@ Private Arabic temp-mail inbox for `outlooka.shop`, built as one Cloudflare Work
   copyable codes (4/6/8 digits), Arabic translation, new-message sound +
   toast. Server-side fetching is cached (countries 6h, browse 10m,
   messages 30s, validity checks 24h) and capped to limit site load.
+  Since 2026-12-23 receive-sms.cc gates message bodies behind a free
+  account: set env secrets `SMS_ACCOUNT_EMAIL` / `SMS_ACCOUNT_PASSWORD`
+  (or POST them as admin to `/api/numbers/account`, stored in D1
+  `worker_secrets`) and the worker logs in automatically, caching the
+  session cookie in `worker_secrets` and re-logging in when gated again.
+  If login is unavailable it falls back to the same public pool on
+  asms.ai so codes stay readable.
 
 ## Deploy
 1. `npm install`
