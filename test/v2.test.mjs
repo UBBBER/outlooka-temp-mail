@@ -657,7 +657,7 @@ let bobMsgId;
     body: { number: "12540000000", slug: "US", name: "United States" } });
   const realFetch2 = globalThis.fetch;
   globalThis.fetch = async (url) => {
-    if (String(url).includes("receive-sms.cc")) {
+    if (/receive-sms\.cc|tempsmsonline\.com|asms\.ai|receive-sms\.app|freephonenum\.com/.test(String(url))) {
       return new Response("<html><body>Error 404 (Not Found)!!!</body></html>",
         { status: 404, headers: { "content-type": "text/html" } });
     }
