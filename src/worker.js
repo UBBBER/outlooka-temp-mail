@@ -254,6 +254,17 @@ function rateLimited(key, limit, windowMs) {
   return false;
 }
 
+// Failed-login throttle keyed by IP+username: an attacker hammering the
+// admin account from one IP gets throttled there, without locking the
+// admin out from everywhere (the DB account lock below is not applied
+// to admins for exactly that reason).
+function loginFailures(key, windowMs) {
+  const now = Date.now();
+  const bucket = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  rateBuckets.set(key, bucket);
+  return bucket;
+}
+
 // ---------- addresses ----------
 function randomLocal() {
   const name = AMERICAN_NAMES[Math.floor(Math.random() * AMERICAN_NAMES.length)];
@@ -384,7 +395,16 @@ export function parseMime(raw, depth = 0) {
   }
 
   if (!text && html) {
-    text = html
+    // Keep link targets: activation links often live only in <a href>
+    // behind a button label, and stripping tags would lose them.
+    text = html.replace(/<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi,
+      (m, dq, sq, label) => {
+        const href = String(dq || sq || "").replace(/&amp;/gi, "&").trim();
+        const cleanLabel = label.replace(/<[^>]+>/g, " ").trim();
+        if (!/^https?:\/\//i.test(href)) return cleanLabel;
+        return cleanLabel && !href.includes(cleanLabel) ? `${cleanLabel} (${href})` : href;
+      });
+    text = text
       .replace(/<style[\s\S]*?<\/style>/gi, " ")
       .replace(/<script[\s\S]*?<\/script>/gi, " ")
       .replace(/<br\s*\/?>/gi, "\n")
@@ -392,6 +412,14 @@ export function parseMime(raw, depth = 0) {
       .replace(/<[^>]+>/g, " ")
       .trim();
     text = cleanText(text);
+  }
+
+  if (text && html) {
+    // Text part exists but the HTML part may carry links it omits.
+    const links = [...new Set([...html.matchAll(/<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)]
+      .map((m) => String(m[1] || m[2] || "").replace(/&amp;/gi, "&").trim())
+      .filter((h) => /^https?:\/\//i.test(h) && !text.includes(h)))].slice(0, 20);
+    if (links.length) text += "\n\nروابط:\n" + links.join("\n");
   }
 
   return {
@@ -464,6 +492,15 @@ export function extractCode(subject, body) {
     // Keyword before the number: "code is 1234", "رمز التحقق: 123456"
     const kwBefore = new RegExp(CODE_KEYWORDS + "[^\\d]{0,40}?(?<!\\d)(\\d{4,8})(?!\\d)", "gi");
     while ((m = kwBefore.exec(hay))) add(m[1], kwBase + 100, m[0]);
+    // Grouped digits next to a keyword: "code is 123-456" / "123 456".
+    const kwGrouped = new RegExp(CODE_KEYWORDS + "[^\\d]{0,40}?(?<!\\d)(\\d{3}[ -]\\d{3}|\\d{4}[ -]\\d{4})(?!\\d)", "gi");
+    while ((m = kwGrouped.exec(hay))) add(m[1], kwBase + 100, m[0]);
+    const kwGroupedAfter = new RegExp("(?<!\\d)(\\d{3}[ -]\\d{3}|\\d{4}[ -]\\d{4})(?!\\d)[^\\d]{0,30}?" + CODE_KEYWORDS, "gi");
+    while ((m = kwGroupedAfter.exec(hay))) add(m[1], kwBase + 95, m[0]);
+    // Alphanumeric codes next to a keyword: "code: AB12CD" / "AB1-CD2".
+    // Must mix letters and digits so plain words never qualify.
+    const kwAlnum = new RegExp(CODE_KEYWORDS + "[\\s\\S]{0,40}?(?<![A-Za-z0-9-])((?=[A-Za-z0-9-]*\\d)(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9]{2,4}-[A-Za-z0-9]{2,4}|(?=[A-Za-z0-9]*\\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{4,8})(?![A-Za-z0-9-])", "gi");
+    while ((m = kwAlnum.exec(hay))) candidates.push({ digits: m[1].toUpperCase(), score: kwBase + 90 });
     // Keyword after the number: "123456 is your code"
     const kwAfter = new RegExp("(?<!\\d)(\\d{4,8})(?!\\d)[^\\d]{0,30}?" + CODE_KEYWORDS, "gi");
     while ((m = kwAfter.exec(hay))) add(m[1], kwBase + 95, m[0]);
@@ -538,6 +575,7 @@ async function storeMessage(env, recipient, sender, raw) {
     `INSERT INTO addresses(address, created_at, last_used_at, owner_id) VALUES(?1, ?2, ?2, ?3)
      ON CONFLICT(address) DO UPDATE SET last_used_at=excluded.last_used_at`
   ).bind(recipient, now, ownerId).run();
+  const code = extractCode(parsed.subject, parsed.text);
   const result = await env.DB.prepare(
     `INSERT INTO messages(recipient, sender, subject, body_text, body_html, code, received_at, owner_id)
      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
@@ -547,7 +585,7 @@ async function storeMessage(env, recipient, sender, raw) {
     parsed.subject,
     parsed.text,
     "", // body_html is not stored: UI shows text only, HTML is dead weight + XSS surface
-    extractCode(parsed.subject, parsed.text),
+    code,
     now,
     ownerId
   ).run();
@@ -560,7 +598,7 @@ async function storeMessage(env, recipient, sender, raw) {
      )`
   ).bind(recipient, MAX_PER_ADDRESS).run();
 
-  return { id: result.meta?.last_row_id, ownerId, sender: parsed.from || sender || "", subject: parsed.subject, code: extractCode(parsed.subject, parsed.text) };
+  return { id: result.meta?.last_row_id, ownerId, sender: parsed.from || sender || "", subject: parsed.subject, code };
 }
 
 
@@ -750,7 +788,7 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000) {
     if (!result.valid) result.error = "مش قادر أقرأ صفحة الرقم، يمكن شكل الموقع اتغير";
   }
   await smsCacheSet(env, key, result);
-  if (page === 1) await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid });
+  if (page === 1) await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid, notFound: !!result.notFound });
   return result;
 }
 
@@ -1661,7 +1699,8 @@ function beepMail(){
   }catch(e){}
 }
 function noteIncoming(messages){
-  if(!messages||!messages.length)return;
+  if(!messages)return;
+  if(!messages.length){if(knownMaxId===null)knownMaxId=0;return}
   var maxId=Math.max.apply(null,messages.map(function(m){return m.id}));
   if(knownMaxId===null){knownMaxId=maxId;return}
   if(maxId<=knownMaxId)return;
@@ -2600,23 +2639,32 @@ async function handleLogin(request, env) {
     await hashPassword(password, "AAAAAAAAAAAAAAAAAAAAAA", PBKDF2_ITERATIONS).catch(() => {});
     return json({ error: "اسم المستخدم أو كلمة السر غلط" }, 401);
   }
+  const failKey = "loginfail:" + ip + ":" + username;
+  if (loginFailures(failKey, LOCK_MS).length >= MAX_FAILED_LOGINS) {
+    return json({ error: "محاولات غلط كتير من الشبكة دي، استنى شوية وحاول تاني" }, 429);
+  }
   if (user.locked_until && user.locked_until > Date.now()) {
     const mins = Math.ceil((user.locked_until - Date.now()) / 60_000);
     return json({ error: `الحساب مقفول مؤقتًا بسبب محاولات غلط كتير، حاول بعد ${mins} دقيقة` }, 429);
   }
   const ok = await verifyPassword(password, user);
   if (!ok) {
+    loginFailures(failKey, LOCK_MS).push(Date.now());
     const row = await env.DB.prepare(
       "UPDATE users SET failed_attempts=failed_attempts+1 WHERE id=?1 RETURNING failed_attempts"
     ).bind(user.id).first().catch(() => null);
     const failed = Number(row?.failed_attempts || (user.failed_attempts || 0) + 1);
-    if (failed >= MAX_FAILED_LOGINS) {
+    // Admins are exempt from the account-wide DB lock: anyone could
+    // otherwise lock the admin out by failing logins on purpose. The
+    // IP+username throttle above still slows guessing down.
+    if (failed >= MAX_FAILED_LOGINS && user.role !== "admin") {
       await env.DB.prepare("UPDATE users SET failed_attempts=0, locked_until=?1 WHERE id=?2")
         .bind(Date.now() + LOCK_MS, user.id).run();
     }
     return json({ error: "اسم المستخدم أو كلمة السر غلط" }, 401);
   }
   if (user.disabled) return json({ error: "الحساب ده معطّل، كلم الأدمن" }, 403);
+  rateBuckets.delete(failKey);
   await env.DB.prepare("UPDATE users SET failed_attempts=0, locked_until=0 WHERE id=?1").bind(user.id).run();
   const session = await makeSession(env, user);
   return json({ ok: true, user: publicUser(user) }, 200, {
@@ -2991,19 +3039,25 @@ async function handleApi(request, env, url) {
           tried.add(number);
           const known = await smsCacheGet(env, `check:${slug}:${number}`, 3600_000);
           let valid;
+          let notFound = false;
           let latest = null;
-          if (known) {
+          if (known && (known.valid || known.notFound)) {
             valid = !!known.valid;
+            notFound = !!known.notFound;
             if (valid) {
               checked++;
               const page = await fetchNumberPage(env, slug, number, 1, 30_000);
               valid = !!page.valid;
+              notFound = !!page.notFound;
               latest = page.messages?.[0] || null;
             }
           } else {
+            // Unknown or a stale cache entry that never confirmed a 404:
+            // re-check live instead of blocking on a guess.
             checked++;
             const page = await fetchNumberPage(env, slug, number, 1, 0);
             valid = !!page.valid;
+            notFound = !!page.notFound;
             latest = page.messages?.[0] || null;
             if (checked < 25 && candidates.length < count) {
               await new Promise((r) => setTimeout(r, 350));
@@ -3016,7 +3070,9 @@ async function handleApi(request, env, url) {
               latest_code: latest?.code || "",
               last_message_at_text: latest?.time || "",
             });
-          } else {
+          } else if (notFound) {
+            // Only a confirmed 404 blocks a number. A parse failure or a
+            // site redesign must not blacklist numbers that still work.
             blocked++;
             const now = Date.now();
             await env.DB.prepare(
@@ -3304,9 +3360,18 @@ async function handleApi(request, env, url) {
     const full = await env.DB.prepare("SELECT * FROM users WHERE id=?1").bind(user.id).first();
     if (!(await verifyPassword(current, full))) return json({ error: "كلمة السر الحالية غلط" }, 401);
     const { hash, salt, iterations } = await hashPassword(next);
-    await env.DB.prepare("UPDATE users SET password_hash=?1, salt=?2, iterations=?3, session_version=session_version+1 WHERE id=?4")
-      .bind(hash, salt, iterations, user.id).run();
-    return json({ ok: true });
+    const updated = await env.DB.prepare(
+      "UPDATE users SET password_hash=?1, salt=?2, iterations=?3, session_version=session_version+1 WHERE id=?4 RETURNING session_version"
+    ).bind(hash, salt, iterations, user.id).first();
+    // Bumping session_version kills every other session; hand this one a
+    // fresh cookie at the new version so the user is not logged out.
+    const session = await makeSession(env, {
+      id: user.id,
+      session_version: Number(updated?.session_version ?? (user.session_version || 0) + 1),
+    });
+    return json({ ok: true }, 200, {
+      "set-cookie": sessionCookie(session, SESSION_DAYS * 86400),
+    });
   }
 
   return json({ error: "مش موجود" }, 404);
@@ -3379,8 +3444,35 @@ export default {
       return;
     }
     await ensureDb(env);
-    const rawBuffer = await new Response(message.raw).arrayBuffer();
-    const bytes = new Uint8Array(rawBuffer.slice(0, MAX_RAW_BYTES));
+    // Read the raw stream with a hard cap instead of buffering a huge
+    // message whole and slicing after the fact.
+    const chunks = [];
+    let total = 0;
+    const rawStream = typeof message.raw === "string"
+      ? new Response(message.raw).body
+      : message.raw;
+    if (rawStream && typeof rawStream.getReader === "function") {
+      const reader = rawStream.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (total + value.length > MAX_RAW_BYTES) {
+          chunks.push(value.subarray(0, MAX_RAW_BYTES - total));
+          total = MAX_RAW_BYTES;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        total += value.length;
+      }
+    } else {
+      const buf = new Uint8Array(await new Response(message.raw).arrayBuffer());
+      chunks.push(buf.subarray(0, MAX_RAW_BYTES));
+      total = chunks[0].length;
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     let raw = "";
     for (let i = 0; i < bytes.length; i += 32768) {
       raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
@@ -3403,7 +3495,10 @@ export default {
         forwardOk = owner?.role === "admin";
       }
     } catch { forwardOk = false; }
-    if (forwardOk && env.FORWARD_TO && (await getSetting(env, "forward_enabled", "1")) !== "0") {
+    // Cap forwards so a spam wave to unassigned addresses cannot flood
+    // the admin Gmail; the inbox copy is stored either way.
+    if (forwardOk && env.FORWARD_TO && !rateLimited("forward", 60, 3600_000)
+        && (await getSetting(env, "forward_enabled", "1")) !== "0") {
       try {
         await message.forward(env.FORWARD_TO);
       } catch {
