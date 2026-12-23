@@ -966,6 +966,60 @@ export function dedupeNumbers(lists) {
   }
   return out;
 }
+// ---------- Number search (Eslam: «عدل اني اقدر ابحث عن الرقم») ----------
+// Accepts +358..., 00358..., spaces/dashes/parens, Arabic-Indic digits.
+export function normalizePhoneQuery(raw) {
+  let digits = String(raw || "")
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/\D/g, "");
+  if (digits.startsWith("00")) digits = digits.slice(2);
+  return digits.slice(0, 15);
+}
+// Calling code -> slug for the countries our sources carry. Longest
+// prefix wins; 1 = US/Canada (US default, Canada checked via saved).
+export const CALLING_CODE_SLUGS = {
+  "1": ["US", "United States"], "44": ["UK", "United Kingdom"],
+  "358": ["Finland", "Finland"], "31": ["Netherlands", "Netherlands"],
+  "46": ["Sweden", "Sweden"], "49": ["Germany", "Germany"],
+  "33": ["France", "France"], "32": ["Belgium", "Belgium"],
+  "995": ["Georgia", "Georgia"], "34": ["Spain", "Spain"],
+  "39": ["Italy", "Italy"], "48": ["Poland", "Poland"],
+  "45": ["Denmark", "Denmark"], "47": ["Norway", "Norway"],
+  "43": ["Austria", "Austria"], "41": ["Switzerland", "Switzerland"],
+  "351": ["Portugal", "Portugal"], "353": ["Ireland", "Ireland"],
+  "420": ["Czech", "Czechia"], "36": ["Hungary", "Hungary"],
+  "40": ["Romania", "Romania"], "380": ["Ukraine", "Ukraine"],
+  "7": ["Russia", "Russia"], "90": ["Turkey", "Turkey"],
+  "61": ["Australia", "Australia"], "62": ["Indonesia", "Indonesia"],
+  "91": ["India", "India"], "63": ["Philippines", "Philippines"],
+  "84": ["Vietnam", "Vietnam"], "66": ["Thailand", "Thailand"],
+  "60": ["Malaysia", "Malaysia"], "65": ["Singapore", "Singapore"],
+  "81": ["Japan", "Japan"], "82": ["Korea", "Korea"],
+  "86": ["China", "China"], "852": ["HongKong", "Hong Kong"],
+  "55": ["Brazil", "Brazil"], "52": ["Mexico", "Mexico"],
+  "20": ["Egypt", "Egypt"], "966": ["SaudiArabia", "Saudi Arabia"],
+  "971": ["UAE", "UAE"], "972": ["Israel", "Israel"],
+  "30": ["Greece", "Greece"], "27": ["SouthAfrica", "South Africa"],
+  "234": ["Nigeria", "Nigeria"], "254": ["Kenya", "Kenya"],
+  "92": ["Pakistan", "Pakistan"], "880": ["Bangladesh", "Bangladesh"],
+};
+export function guessSlugForNumber(number) {
+  const digits = normalizePhoneQuery(number);
+  for (let len = 3; len >= 1; len--) {
+    const hit = CALLING_CODE_SLUGS[digits.slice(0, len)];
+    if (hit) return { slug: hit[0], name: hit[1] };
+  }
+  return { slug: "International", name: "International" };
+}
+// Rank matches: exact first, then prefix, then contains; saved first.
+export function rankSearchResults(results, query) {
+  const score = (r) => (r.number === query ? 0 : r.number.startsWith(query) ? 1 : 2)
+    - (r.saved ? 0.5 : 0);
+  return [...results].sort((a, b) => score(a) - score(b)
+    || a.number.length - b.number.length || a.number.localeCompare(b.number));
+}
+
 // ---------- Number checker (Eslam: «اداة فحص لفحص الأرقام») ----------
 // A number can come back after days, sit quiet for a month, or be
 // deleted from the source. Classify by latest-message age + existence.
@@ -2123,6 +2177,17 @@ input,select{border-radius:16px;
         <button class="secondary small numSource" data-source="receive" onclick="setNumSource('receive')">المصدر القديم</button>
         <span class="muted" id="numSourceNote"></span>
       </div>
+      <div class="card" style="padding:12px">
+        <div class="row">
+          <input id="numberSearch" dir="ltr" inputmode="tel" autocomplete="off"
+            placeholder="+358 45 739 88999 أو جزء من الرقم"
+            style="text-align:left;flex:1;min-width:0"
+            onkeydown="if(event.key==='Enter')searchNumber()">
+          <button onclick="searchNumber()">🔍 ابحث</button>
+          <button class="secondary hidden" id="numberSearchClear" onclick="clearNumberSearch()">✕</button>
+        </div>
+        <div id="numberSearchResults" class="numGrid" style="margin-top:12px"></div>
+      </div>
       <p class="muted" id="numbersStatus"></p>
       <div class="card hidden" id="smsSessionCard">
         <h2 style="margin-top:0">🔐 جلسة المصدر القديم (للأدمن)</h2>
@@ -2987,6 +3052,32 @@ function flagFor(slug){
   return map[slug]||"🌍";
 }
 function numStatus(t){var el=$("numbersStatus");if(el)el.textContent=t||""}
+async function searchNumber(){
+  var q=$("numberSearch").value.trim();
+  var box=$("numberSearchResults");
+  if(q.replace(/\D/g,"").length<3){toast("اكتب 3 أرقام على الأقل من الرقم");return}
+  $("numberSearchClear").classList.remove("hidden");
+  box.innerHTML='<p class="muted">بيدور على الرقم في كل المصادر…</p>';
+  try{
+    var d=await api("/api/numbers/search?q="+encodeURIComponent(q));
+    var list=d.results||[];
+    if(!list.length){
+      box.innerHTML='<p class="muted">مش لاقي الرقم ده في أي مصدر. اتأكد من الرقم أو جرّب جزء تاني منه.</p>';
+      return;
+    }
+    box.innerHTML=list.map(numberCardHtml).join("");
+    var exact=list.find(function(n){return n.exact});
+    if(exact&&list.length===1){
+      openNumber(exact.number,exact.country_slug,exact.country_name,exact.source||"");
+    }else{
+      numStatus("لقيت "+list.length+" رقم مطابق، اختر اللي عايزه");
+    }
+  }catch(e){box.innerHTML='<p class="muted">'+esc(e.message)+'</p>';toast(e.message)}
+}
+function clearNumberSearch(){
+  $("numberSearch").value="";$("numberSearchResults").innerHTML="";
+  $("numberSearchClear").classList.add("hidden");numStatus("");
+}
 function showNumTab(tab){
   numState.tab=tab;
   document.querySelectorAll(".numPane").forEach(function(el){el.classList.add("hidden")});
@@ -3094,10 +3185,11 @@ function checkLineHtml(n,rec){
   if(c)return '<div class="meta" style="margin-top:6px">'+esc(c.label)
     +(c.from_cache?" · من الكاش":"")+' · اتفحص '+new Date(c.checked_at).toLocaleString("ar-EG")+'</div>'
     +(c.uber_label?'<div class="meta" style="margin-top:2px">'+esc(c.uber_label)+'</div>':"");
-  if(rec&&rec.check_status&&rec.check_at)return '<div class="meta" style="margin-top:6px">'
-    +esc(rec.check_detail||rec.check_status)+' · آخر فحص '
-    +new Date(Number(rec.check_at)).toLocaleString("ar-EG")+'</div>'
-    +(rec.uber_detail?'<div class="meta" style="margin-top:2px">'+esc(rec.uber_detail)+'</div>':"");
+  var src=(rec&&rec.check_status)?rec:(n.check_status?n:null);
+  if(src&&src.check_at)return '<div class="meta" style="margin-top:6px">'
+    +esc(src.check_detail||src.check_status)+' · آخر فحص '
+    +new Date(Number(src.check_at)).toLocaleString("ar-EG")+'</div>'
+    +((src.uber_detail||src.uber_label)?'<div class="meta" style="margin-top:2px">'+esc(src.uber_detail||src.uber_label)+'</div>':"");
   return "";
 }
 async function checkNumbers(list,btn){
@@ -3797,6 +3889,79 @@ async function handleApi(request, env, url) {
         if (!countries.length) return json({ error: "مش قادر أقرأ قائمة البلاد، يمكن شكل الموقع اتغير" }, 502);
         await smsCacheSet(env, cacheKey, countries);
         return json({ countries, cached: false, source });
+      }
+
+      if (url.pathname === "/api/numbers/search" && request.method === "GET") {
+        // Search by full or partial number across saved numbers, cached
+        // browse lists from every source, and — for a full number — a
+        // live probe of the readable sources + the old source.
+        if (rateLimited("numsearch:" + user.id, 30, 60_000)) return json({ error: "استنى شوية قبل البحث التاني" }, 429);
+        const q = normalizePhoneQuery(url.searchParams.get("q"));
+        if (q.length < 3) return json({ error: "اكتب 3 أرقام على الأقل من الرقم" }, 400);
+        const byNumber = new Map();
+        const add = (r) => {
+          const cur = byNumber.get(r.number);
+          if (!cur || (r.saved && !cur.saved)) byNumber.set(r.number, { ...cur, ...r });
+        };
+        // 1) Saved (own, or everyone's for admin) — includes check/Uber state.
+        const savedRows = await env.DB.prepare(
+          `SELECT s.*, u.username AS owner_username FROM saved_numbers s
+           LEFT JOIN users u ON u.id=s.owner_id
+           WHERE s.number LIKE ?1 ${isAdmin ? "" : "AND s.owner_id=?2"}
+           ORDER BY s.updated_at DESC LIMIT 50`
+        ).bind(`%${q}%`, ...(isAdmin ? [] : [user.id])).all().catch(() => ({ results: [] }));
+        for (const r of savedRows.results || []) {
+          add({ ...r, saved: true, exact: r.number === q });
+        }
+        // 2) Cached browse lists (all sources/countries seen recently).
+        const cacheRows = await env.DB.prepare(
+          "SELECT cache_key, payload FROM number_checks WHERE cache_key LIKE 'browse:%' ORDER BY fetched_at DESC LIMIT 200"
+        ).all().catch(() => ({ results: [] }));
+        for (const row of cacheRows.results || []) {
+          let list = [];
+          try { list = JSON.parse(row.payload); } catch { continue; }
+          const slugFromKey = String(row.cache_key).split(":").slice(-2, -1)[0] || "";
+          for (const n of Array.isArray(list) ? list : []) {
+            if (n?.number && n.number.includes(q)) {
+              add({ number: n.number, country_slug: n.country_slug || slugFromKey,
+                country_name: n.country_name || n.country_slug || slugFromKey,
+                source: n.source || "", last_message_at_text: n.last_message_at_text || "",
+                message_count: n.message_count ?? null, exact: n.number === q });
+            }
+          }
+        }
+        // 3) Full number: probe every source live, even if not listed.
+        let exact = byNumber.get(q) || null;
+        if (q.length >= 7 && !exact?.saved) {
+          const guess = exact?.country_slug
+            ? { slug: exact.country_slug, name: exact.country_name || exact.country_slug }
+            : guessSlugForNumber(q);
+          const [readable, old] = await Promise.all([
+            fetchReadableAny(guess.slug, q).catch(() => null),
+            fetchNumberPage(env, guess.slug, q, 1, 30_000).catch(() => null),
+          ]);
+          const hit = readable
+            ? { source: readable.source, messages: readable.messages, gated: false }
+            : old?.valid
+              ? { source: old.source || "receive", messages: old.messages, gated: !!old.gated }
+              : null;
+          if (hit) {
+            const verdict = classifyNumberCheck(
+              hit.gated ? { gated: true, messages: [] } : { messages: hit.messages });
+            const uber = hit.gated
+              ? { uber_status: "uber_unknown", uber_label: "🚗 Uber: مش قادر أحكم، رسائل الرقم محجوبة" }
+              : classifyUberEvidence(hit.messages || []);
+            add({ number: q, country_slug: guess.slug, country_name: guess.name,
+              source: hit.source, exact: true, found_live: true,
+              last_message_at_text: hit.messages?.[0]?.time || "",
+              latest_code: hit.messages?.[0]?.code || "",
+              check_status: verdict.status, check_detail: verdict.label,
+              check_at: Date.now(), ...uber });
+            exact = byNumber.get(q);
+          }
+        }
+        const results = rankSearchResults([...byNumber.values()], q).slice(0, 50);
+        return json({ query: q, results, exact: exact ? exact.number : null });
       }
 
       if (url.pathname === "/api/numbers/browse" && request.method === "GET") {
