@@ -214,6 +214,10 @@ function ensureDb(env) {
         "ALTER TABLE saved_numbers ADD COLUMN check_status TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE saved_numbers ADD COLUMN check_at INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE saved_numbers ADD COLUMN check_detail TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE saved_numbers ADD COLUMN source TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE saved_numbers ADD COLUMN uber_status TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE saved_numbers ADD COLUMN uber_at INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE saved_numbers ADD COLUMN uber_detail TEXT NOT NULL DEFAULT ''",
       ]) {
         try { await env.DB.prepare(sql).run(); } catch { /* already exists */ }
       }
@@ -789,7 +793,8 @@ export function parseAsmsNumbers(html) {
     if (seen.has(number)) continue;
     seen.add(number);
     const inner = stripTags(m[2]).replace(/\s+/g, " ").trim();
-    const time = (inner.match(/(\d+\s*(?:s|m|h|d|w)\s*ago|just now|\d+\s+(?:seconds?|minutes?|hours?|days?|weeks?)\s+ago)/i) || [])[1] || "";
+    const time = (inner.match(/(\d+\s*(?:s|m|h|d|w|mo)\s*ago|just now|\d+\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?)\s+ago)/i) || [])[1] || "";
+    const noMessages = /no messages yet/i.test(inner);
     const count = (inner.replace("+" + number, "").match(/([\d,]+)\s*(?:messages?|sms)?\s*(?:\d+\s*[smhdw]\s*ago|$)/i) || [])[1];
     const nameMatch = inner.replace("+" + number, "").trim().match(/^([A-Za-z][A-Za-z ]*?)(?:\s+[\d,]+|\s+\d+\s*[smhdw]\s*ago|$)/);
     const name = (nameMatch?.[1] || "").trim();
@@ -797,9 +802,10 @@ export function parseAsmsNumbers(html) {
     out.push({
       number, country_slug: known?.slug || name.replace(/\s+/g, "") || "",
       country_name: name || known?.name || "",
-      message_count: count ? Number(count.replaceAll(",", "")) : null,
-      last_message_at_text: time.replace(/^(\d+)\s*([smhdw])\s*ago$/i,
-        (_, n, u) => `${n} ${{ s: "seconds", m: "minutes", h: "hours", d: "days", w: "weeks" }[u.toLowerCase()]} ago`),
+      message_count: noMessages ? 0 : (count ? Number(count.replaceAll(",", "")) : null),
+      last_message_at_text: noMessages ? "no messages yet"
+        : time.replace(/^(\d+)\s*(mo|[smhdw])\s*ago$/i,
+          (_, n, u) => `${n} ${{ s: "seconds", m: "minutes", h: "hours", d: "days", w: "weeks", mo: "months" }[u.toLowerCase()]} ago`),
       source: "asms",
     });
   }
@@ -984,13 +990,65 @@ export function classifyNumberCheck(result, now = Date.now()) {
   }
   const first = msgs[0];
   let age = first.ts ? Math.max(0, (now - first.ts) / 3600_000) : ageHoursFromText(first.time);
-  if (age == null) age = 0;
+  if (age == null) return { status: "active", label: "✅ موجود ورسائله مقروءة، بس وقت آخر رسالة مش معروف من المصدر", age_hours: null };
   const ageText = age < 1 ? "من أقل من ساعة"
     : age < 24 ? `من ${Math.round(age)} ساعة`
     : age < 48 ? "من يوم" : `من ${Math.round(age / 24)} يوم`;
   if (age <= 48) return { status: "active", label: `✅ شغال، آخر رسالة ${ageText}`, age_hours: age };
   if (age <= 24 * 14) return { status: "slow", label: `🟡 هادي، آخر رسالة ${ageText}، ممكن يرجع يشتغل`, age_hours: age };
   return { status: "quiet", label: `💤 ساكت، آخر رسالة ${ageText}، ممكن يرجع بعد أيام أو يقعد شهر`, age_hours: age };
+}
+
+
+// ---------- Uber evidence check (Eslam: فحص الرقم على أوبر) ----------
+// Honest, lawful: reads only the number's public inbox history that the
+// checker already fetched. Never sends a code or touches Uber. Absence
+// of Uber mail is NOT proof the number is accepted; a ban-looking mail
+// may be about someone else who used this public number before.
+export function classifyUberEvidence(messages, now = Date.now()) {
+  const msgs = Array.isArray(messages) ? messages : [];
+  const scanned = msgs.length;
+  if (!scanned) return { uber_status: "uber_unknown",
+    uber_label: "🚗 Uber: مش قادر أحكم، مفيش رسائل مقروءة على الرقم",
+    evidence: { scanned: 0, uber_count: 0, code_count: 0, risk_count: 0 } };
+  const isUber = (m) => /\buber\b/i.test(`${m.sender || ""} ${m.text || ""}`);
+  const isEats = (m) => /uber\s*eats/i.test(`${m.sender || ""} ${m.text || ""}`);
+  const riskRe = /account (has been )?(disabled|deactivated|suspended|permanently blocked)|permanently (blocked|deactivated|disabled)|can no longer use uber|no longer (eligible|able) to (use|drive|ride)|تم (حظر|إيقاف|تعطيل) حسابك|حسابك (محظور|موقوف)/i;
+  const codeRe = /verification code|your (uber )?code|code is|رمز التحقق|كود التحقق/i;
+  const ageOf = (m) => m.ts ? Math.max(0, (now - m.ts) / 3600_000) : ageHoursFromText(m.time);
+  const uber = msgs.filter(isUber);
+  const eats = uber.filter(isEats);
+  const core = uber.filter((m) => !isEats(m));
+  const risk = core.filter((m) => riskRe.test(m.text || ""));
+  const codes = core.filter((m) => m.code || codeRe.test(m.text || ""));
+  const ages = (list) => list.map(ageOf).filter((a) => a != null);
+  const latestCodeAge = ages(codes).length ? Math.min(...ages(codes)) : null;
+  const latestUberAge = ages(uber).length ? Math.min(...ages(uber)) : null;
+  const ageText = (h) => h == null ? "من وقت مش معروف"
+    : h < 1 ? "من أقل من ساعة" : h < 24 ? `من ${Math.round(h)} ساعة`
+    : h < 48 ? "من يوم" : `من ${Math.round(h / 24)} يوم`;
+  const evidence = { scanned, uber_count: uber.length, eats_count: eats.length,
+    code_count: codes.length, risk_count: risk.length,
+    latest_uber_age_hours: latestUberAge, latest_code_age_hours: latestCodeAge };
+  if (risk.length) {
+    const snippet = String(risk[0].text || "").replace(/\b\d{4,8}\b/g, "•••").slice(0, 140);
+    return { uber_status: "uber_risk", evidence,
+      uber_label: `🚗 Uber: 🔴 فيه رسالة حظر/إيقاف في سجل الرقم (${ageText(ageOf(risk[0]))}) — ممكن تكون عن حد استخدم الرقم قبلك: «${snippet}»` };
+  }
+  if (codes.length && latestCodeAge != null && latestCodeAge <= 48) {
+    return { uber_status: "uber_code_recent", evidence,
+      uber_label: `🚗 Uber: 🟠 كود Uber وصل ${ageText(latestCodeAge)} (${codes.length} كود في السجل) — غالبًا حد بيستخدم الرقم دلوقتي` };
+  }
+  if (codes.length) {
+    return { uber_status: "uber_code_old", evidence,
+      uber_label: `🚗 Uber: 🟡 الرقم اتستخدم مع Uber قبل كده، آخر كود ${ageText(latestCodeAge)} (${codes.length} كود في السجل)` };
+  }
+  if (uber.length) {
+    return { uber_status: "uber_activity", evidence,
+      uber_label: `🚗 Uber: 🔵 فيه ${uber.length} رسالة Uber من غير أكواد، آخرها ${ageText(latestUberAge)}` };
+  }
+  return { uber_status: "no_uber_evidence", evidence,
+    uber_label: `🚗 Uber: ⚪ مفيش رسائل Uber في آخر ${scanned} رسالة اتقرت — ده مش ضمان إن Uber هيقبل الرقم` };
 }
 
 // Safe diagnostic from a login POST response: page title + visible
@@ -1193,7 +1251,9 @@ async function smsLogin(env) {
     }
     const cookie = jarToHeader(jar);
     debug.new_cookies = [...jar.keys()].filter((k) => !anonCookies.has(k));
-    if (cookie) await smsSecretSet(env, "sms_session", cookie);
+    // Only overwrite the stored session on a genuinely new cookie, so a
+    // failed auto-login never destroys a manually saved browser session.
+    if (cookie && debug.new_cookies.length) await smsSecretSet(env, "sms_session", cookie);
     await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug));
     return cookie;
   } catch (e) {
@@ -1258,7 +1318,7 @@ async function fetchAsmsPage(path) {
   if (finalHost !== "asms.ai" && !finalHost.endsWith(".asms.ai")) {
     throw Object.assign(new Error("موقع الأرقام البديل حوّل الطلب لمكان غير متوقع"), { status: 502 });
   }
-  return { status: res.status, html: (await res.text()).slice(0, 2_000_000) };
+  return { status: res.status, html: (await res.text()).slice(0, 2_000_000), finalUrl: res.url };
 }
 async function fetchReadablePage(host, path) {
   const res = await fetch(`https://${host}` + path, {
@@ -1292,34 +1352,45 @@ async function fetchFpnMessages(slug, number) {
 }
 async function fetchAsmsMessages(number) {
   try {
-    const { status, html } = await fetchAsmsPage(`/number/${number}`);
+    const { status, html, finalUrl } = await fetchAsmsPage(`/number/${number}`);
     if (status === 404) return null;
+    // US asms numbers redirect /number/<n> -> /united-states (no inbox
+    // there); parsing that country page yielded 0 messages and the
+    // number was wrongly declared gone. Treat redirect-away as miss so
+    // other readable sources get their chance.
+    if (finalUrl && !new URL(finalUrl).pathname.includes(`/number/${number}`)) return null;
     const messages = parseAsmsMessages(html);
     return messages.length ? messages : null;
   } catch { return null; }
 }
 
+
+// Try every readable source in parallel, first with messages wins.
+// A single source missing a number (e.g. asms US redirect) must never
+// declare it gone while another source has it.
+async function fetchReadableAny(slug, number, exclude = "") {
+  const jobs = [];
+  if (exclude !== "asms") jobs.push(fetchAsmsMessages(number).then((m) => m && { messages: m, source: "asms" }));
+  if (exclude !== "rsa") jobs.push(fetchRsaMessages(number).then((m) => m && { messages: m, source: "rsa" }));
+  if (exclude !== "fpn" && (slug === "US" || slug === "Canada")) {
+    jobs.push(fetchFpnMessages(slug, number).then((m) => m && { messages: m, source: "fpn" }));
+  }
+  const settled = await Promise.allSettled(jobs);
+  for (const r of settled) if (r.status === "fulfilled" && r.value) return r.value;
+  return null;
+}
 async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, source = "") {
-  const key = `messages:v2:${source || "auto"}:${slug}:${number}:${page}`;
+  const key = `messages:v3:${source || "auto"}:${slug}:${number}:${page}`;
   const cached = await smsCacheGet(env, key, maxAgeMs);
   if (cached) return cached;
-  if ((source === "rsa" || source === "fpn") && page === 1) {
-    const messages = source === "rsa"
-      ? await fetchRsaMessages(number) : await fetchFpnMessages(slug, number);
-    const result = messages
-      ? { valid: true, messages, source }
-      : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على مصدر الأرقام المقروءة" };
-    await smsCacheSet(env, key, result);
-    await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid, notFound: !!result.notFound });
-    return result;
-  }
-  if (source === "asms" && page === 1) {
-    // Opened from the asms browse list: read its inbox directly, no
-    // receive-sms.cc round-trip and no login needed.
-    const messages = await fetchAsmsMessages(number);
-    const result = messages
-      ? { valid: true, messages, source: "asms" }
-      : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على مصدر الأرقام المقروءة" };
+  if ((source === "rsa" || source === "fpn" || source === "asms") && page === 1) {
+    const first = source === "rsa" ? await fetchRsaMessages(number)
+      : source === "fpn" ? await fetchFpnMessages(slug, number)
+      : await fetchAsmsMessages(number);
+    const hit = first ? { messages: first, source } : await fetchReadableAny(slug, number, source);
+    const result = hit
+      ? { valid: true, messages: hit.messages, source: hit.source }
+      : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على مصادر الأرقام المقروءة" };
     await smsCacheSet(env, key, result);
     await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid, notFound: !!result.notFound });
     return result;
@@ -1342,24 +1413,18 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, s
   if (isNumberNotFound(html, status)) {
     // Not on receive-sms.cc may still be live on asms (saved asms numbers
     // reopen without a source tag): try it before declaring 404/blocking.
-    let fallback = page === 1 ? await fetchAsmsMessages(number) : null;
-    let fbSource = "asms";
-    if (!fallback && page === 1) { fallback = await fetchRsaMessages(number); fbSource = "rsa"; }
-    if (!fallback && page === 1 && (slug === "US" || slug === "Canada")) {
-      fallback = await fetchFpnMessages(slug, number); fbSource = "fpn";
-    }
+    const hit = page === 1 ? await fetchReadableAny(slug, number) : null;
+    const fallback = hit?.messages || null;
+    const fbSource = hit?.source || "asms";
     result = fallback
       ? { valid: true, messages: fallback, source: fbSource }
       : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على الموقع" };
   } else if (isGatedMessages(messages)) {
     // Still gated (no saved account yet, or login failed): fall back to
     // the same public pool on asms.ai so codes stay readable.
-    let fallback = page === 1 ? await fetchAsmsMessages(number) : null;
-    let fbSource = "asms";
-    if (!fallback && page === 1) { fallback = await fetchRsaMessages(number); fbSource = "rsa"; }
-    if (!fallback && page === 1 && (slug === "US" || slug === "Canada")) {
-      fallback = await fetchFpnMessages(slug, number); fbSource = "fpn";
-    }
+    const hit = page === 1 ? await fetchReadableAny(slug, number) : null;
+    const fallback = hit?.messages || null;
+    const fbSource = hit?.source || "asms";
     if (fallback) {
       result = { valid: true, messages: fallback, source: fbSource };
     } else {
@@ -2059,6 +2124,12 @@ input,select{border-radius:16px;
         <span class="muted" id="numSourceNote"></span>
       </div>
       <p class="muted" id="numbersStatus"></p>
+      <div class="card hidden" id="smsSessionCard">
+        <h2 style="margin-top:0">🔐 جلسة المصدر القديم (للأدمن)</h2>
+        <p class="muted" id="smsSessionInfo"></p>
+        <div class="row"><input id="smsSessionCookie" dir="ltr" style="text-align:left;flex:2" placeholder="name=value; name2=value2" autocomplete="off">
+        <button class="secondary" onclick="saveSmsSession()">حفظ الجلسة</button></div>
+      </div>
       <div id="recentNumbers"></div>
 
       <div id="numtab-browse" class="numPane">
@@ -2075,7 +2146,7 @@ input,select{border-radius:16px;
             <select id="checkFilter" onchange="numState.checkFilter=this.value;renderBrowseNumbers();renderSavedNumbers()">
               <option value="all">كل الحالات</option><option value="active">✅ شغال بس</option>
               <option value="slow">🟡 هادي</option><option value="quiet">💤 ساكت</option>
-              <option value="gone">❌ مش موجود</option>
+              <option value="gone">❌ مش موجود</option><option value="gated">🔒 محجوب</option><option value="unknown">⚠️ ما كملش</option>
             </select>
           </div>
           <div id="browseNumbers" class="numGrid"></div>
@@ -2924,7 +2995,7 @@ function showNumTab(tab){
   if(tab==="saved"||tab==="blocked")loadSavedNumbers();
 }
 async function loadNumbers(){
-  renderSoundBtn();showNumTab(numState.tab||"browse");renderRecentNumbers();
+  renderSoundBtn();showNumTab(numState.tab||"browse");renderRecentNumbers();loadSmsSessionInfo();
   if(!numState.countries.length)loadCountries();
   loadSavedNumbers();
   if(!numState.pollTimer){
@@ -2932,6 +3003,25 @@ async function loadNumbers(){
       if(document.visibilityState==="visible"&&!$("view-numbers").classList.contains("hidden"))refreshSavedNumbers(false);
     },20000);
   }
+}
+async function saveSmsSession(){
+  var v=$("smsSessionCookie").value.trim();
+  if(!v){toast("الصق الكوكي الأول");return}
+  try{
+    await api("/api/numbers/session",{method:"POST",body:JSON.stringify({cookie:v})});
+    $("smsSessionCookie").value="";toast("اتحفظت الجلسة ✅ جرّب المصدر القديم دلوقتي");
+    loadSmsSessionInfo();
+  }catch(e){toast(e.message)}
+}
+async function loadSmsSessionInfo(){
+  if(!me||me.role!=="admin")return;
+  $("smsSessionCard").classList.remove("hidden");
+  try{
+    var d=await api("/api/numbers/account");
+    $("smsSessionInfo").textContent=d.manual_session_at
+      ?"فيه جلسة يدوية محفوظة من "+new Date(d.manual_session_at).toLocaleString("ar-EG")+". لو الرسائل رجعت تتحجب، الصق كوكي جديد من متصفحك بعد تسجيل الدخول على receive-sms.cc."
+      :"لسه مفيش جلسة يدوية. سجّل دخول على receive-sms.cc من متصفحك، انسخ كوكي الجلسة، والصقه هنا مرة واحدة والموقع هيستخدمه لحد ما ينتهي.";
+  }catch(e){}
 }
 function renderNumSource(){
   document.querySelectorAll(".numSource").forEach(function(b){
@@ -3002,33 +3092,55 @@ function savedRecordFor(number,slug){
 function checkLineHtml(n,rec){
   var c=numState.checks[n.country_slug+":"+n.number];
   if(c)return '<div class="meta" style="margin-top:6px">'+esc(c.label)
-    +' · اتفحص '+new Date(c.checked_at).toLocaleString("ar-EG")+'</div>';
+    +(c.from_cache?" · من الكاش":"")+' · اتفحص '+new Date(c.checked_at).toLocaleString("ar-EG")+'</div>'
+    +(c.uber_label?'<div class="meta" style="margin-top:2px">'+esc(c.uber_label)+'</div>':"");
   if(rec&&rec.check_status&&rec.check_at)return '<div class="meta" style="margin-top:6px">'
     +esc(rec.check_detail||rec.check_status)+' · آخر فحص '
-    +new Date(Number(rec.check_at)).toLocaleString("ar-EG")+'</div>';
+    +new Date(Number(rec.check_at)).toLocaleString("ar-EG")+'</div>'
+    +(rec.uber_detail?'<div class="meta" style="margin-top:2px">'+esc(rec.uber_detail)+'</div>':"");
   return "";
 }
 async function checkNumbers(list,btn){
-  list=(list||[]).slice(0,30);
+  list=(list||[]).slice();
   if(!list.length){toast("مفيش أرقام للفحص");return}
+  var label=btn?btn.textContent:"";
   if(btn){btn.disabled=true;btn.textContent="بيفحص…"}
-  numStatus("بيفحص "+list.length+" رقم واحد واحد…");
+  var done=0,counts={};
+  var renderProgress=function(){
+    var pct=Math.round(done/list.length*100);
+    numStatus("الفحص: "+done+"/"+list.length+" ("+pct+"%) — ✅"+(counts.active||0)
+      +" 🟡"+(counts.slow||0)+" 💤"+(counts.quiet||0)+" ❌"+(counts.gone||0)
+      +" 🚗علامة حظر Uber: "+(counts.uber_risk||0));
+  };
+  renderProgress();
   try{
-    var d=await api("/api/numbers/check",{method:"POST",body:JSON.stringify({numbers:list.map(function(n){
-      return {number:n.number,slug:n.country_slug,source:n.source||""}})})});
-    (d.results||[]).forEach(function(r){numState.checks[r.country_slug+":"+r.number]=r});
-    var active=(d.results||[]).filter(function(r){return r.status==="active"}).length;
-    numStatus("خلص الفحص: "+active+" شغال من "+(d.results||[]).length
-      +"، والنتائج اتحفظت بتاريخها. الساكت ممكن يرجع يشتغل بعد أيام، افحصه تاني وقتها.");
-    renderBrowseNumbers();loadSavedNumbers();
+    for(var i=0;i<list.length;i+=5){
+      var batch=list.slice(i,i+5);
+      var d=await api("/api/numbers/check",{method:"POST",body:JSON.stringify({
+        force:list.length===1,
+        numbers:batch.map(function(n){return {number:n.number,slug:n.country_slug,source:n.source||""}})})});
+      (d.results||[]).forEach(function(r){
+        numState.checks[r.country_slug+":"+r.number]=r;
+        counts[r.status]=(counts[r.status]||0)+1;
+        if(r.uber_status==="uber_risk")counts.uber_risk=(counts.uber_risk||0)+1;
+      });
+      done+=batch.length;renderProgress();
+      renderBrowseNumbers();renderSavedNumbers();
+    }
+    numStatus("خلص الفحص ✅ "+list.length+" رقم: شغال "+(counts.active||0)
+      +"، هادي "+(counts.slow||0)+"، ساكت "+(counts.quiet||0)
+      +"، مش موجود "+(counts.gone||0)+"، وعلامة حظر Uber على "+(counts.uber_risk||0)
+      +". النتائج اتحفظت بتاريخها على الكروت، وفحص Uber من سجل الرسائل بس من غير ما نبعت أي كود.");
+    loadSavedNumbers();
   }catch(e){numStatus(e.message);toast(e.message)}
-  if(btn){btn.disabled=false;btn.textContent="🔍 افحص تاني"}
+  if(btn){btn.disabled=false;btn.textContent=label||"🔍 افحص تاني"}
 }
 function numberCardHtml(n){
   var rec=n.id?n:savedRecordFor(n.number,n.country_slug);
   var status=rec?rec.status:"";
   var label=(rec&&rec.label)||n.label||"";
-  var code=(rec&&rec.latest_code)||n.latest_code||"";
+  var chk=numState.checks[n.country_slug+":"+n.number];
+  var code=(chk&&chk.latest_code)||(rec&&rec.latest_code)||n.latest_code||"";
   var hasNew=!!(rec&&rec._hasNew);
   var attrs=' data-number="'+esc(n.number)+'" data-slug="'+esc(n.country_slug)+'" data-name="'+esc(n.country_name||"")+'" data-source="'+esc(n.source||"")+'" data-id="'+(rec?rec.id:"")+'"';
   return '<article class="numCard'+(hasNew?" hasNew":"")+'">'
@@ -3113,7 +3225,7 @@ async function saveNumber(ds){
   if(label===null)return;
   try{
     await api("/api/numbers/saved",{method:"POST",body:JSON.stringify({
-      number:ds.number,slug:ds.slug,country_name:ds.name,label:label,status:"saved"})});
+      number:ds.number,slug:ds.slug,country_name:ds.name,label:label,status:"saved",source:ds.source||""})});
     toast("اتحفظ الرقم ⭐");loadSavedNumbers();
   }catch(e){toast(e.message)}
 }
@@ -3123,7 +3235,7 @@ async function setNumberStatus(ds,status){
       await api("/api/numbers/saved/"+ds.id,{method:"PATCH",body:JSON.stringify({status:status})});
     }else{
       await api("/api/numbers/saved",{method:"POST",body:JSON.stringify({
-        number:ds.number,slug:ds.slug,country_name:ds.name,status:status})});
+        number:ds.number,slug:ds.slug,country_name:ds.name,status:status,source:ds.source||""})});
     }
     toast(status==="blocked"?"اتحظر الرقم 🚫":status==="used"?"اتعلم كمستخدم ✅":"اتحفظ الرقم ⭐");
     loadSavedNumbers();
@@ -3634,18 +3746,35 @@ async function handleApi(request, env, url) {
         const cookie = await smsLogin(env);
         return json({ saved: true, login_attempted: !!cookie });
       }
+      if (url.pathname === "/api/numbers/session" && request.method === "POST") {
+        // Manual browser-session fallback for the old source: admin logs
+        // in to receive-sms.cc in a real browser (where login works),
+        // pastes the session cookie here once, worker reuses it until
+        // it expires. Stored only in D1 worker_secrets, never returned.
+        if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
+        const cookie = String(body.cookie || "").trim().slice(0, 4000);
+        if (!/^[A-Za-z0-9_\-.]+=[^;\s]+(;\s*[A-Za-z0-9_\-.]+=[^;\s]+)*$/.test(cookie)) {
+          return json({ error: "شكل الكوكي مش صح، الصقه زي ما هو من المتصفح (name=value; name2=value2)" }, 400);
+        }
+        await smsSecretSet(env, "sms_session", cookie);
+        await smsSecretSet(env, "sms_session_manual_at", String(Date.now()));
+        return json({ saved: true });
+      }
       if (url.pathname === "/api/numbers/account" && request.method === "GET") {
         if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
         const account = await smsAccount(env);
         let loginDebug = null;
         try { loginDebug = JSON.parse(await smsSecretGet(env, "sms_login_debug") || "null"); } catch { /* ignore */ }
+        const manualAt = Number(await smsSecretGet(env, "sms_session_manual_at")) || 0;
         return json({ configured: !!account, email: account?.email || null,
-          source: env.SMS_ACCOUNT_EMAIL ? "env" : (account ? "d1" : null), login_debug: loginDebug });
+          source: env.SMS_ACCOUNT_EMAIL ? "env" : (account ? "d1" : null), login_debug: loginDebug,
+          manual_session_at: manualAt || null,
+          has_session: !!(await smsSecretGet(env, "sms_session")) });
       }
 
       if (url.pathname === "/api/numbers/countries" && request.method === "GET") {
         const source = url.searchParams.get("source") === "receive" ? "receive" : "readable";
-        const cacheKey = source === "readable" ? "countries:readable:v2" : "countries";
+        const cacheKey = source === "readable" ? "countries:readable:v3" : "countries";
         const cached = await smsCacheGet(env, cacheKey, 6 * 3600_000);
         if (cached) return json({ countries: cached, cached: true, source });
         let countries;
@@ -3675,7 +3804,7 @@ async function handleApi(request, env, url) {
         const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
         if (!slug) return json({ error: "بلد غير صحيحة" }, 400);
         const source = url.searchParams.get("source") === "receive" ? "receive" : "readable";
-        const key = `browse:${source}:v2:${slug}:${page}`;
+        const key = `browse:${source}:v3:${slug}:${page}`;
         const cached = await smsCacheGet(env, key, 10 * 60_000);
         if (cached) return json({ numbers: cached, cached: true, source });
         let numbers;
@@ -3698,6 +3827,12 @@ async function handleApi(request, env, url) {
             }
           }
           numbers = dedupeNumbers(await Promise.all(jobs));
+          // Freshest first; dead pool entries (0 messages, or last
+          // message months ago - e.g. asms US) sink to the bottom so
+          // live numbers from other sources lead the list.
+          const ageRank = (n) => n.message_count === 0 ? 1e9
+            : (ageHoursFromText(n.last_message_at_text) ?? 5000);
+          numbers.sort((a, b) => ageRank(a) - ageRank(b));
           if (!numbers.length && page > 1) return json({ error: "مفيش أرقام تانية في البلد دي" }, 404);
         } else {
           const path = page > 1 ? `/${slug}-Phone-Number/Page/${page}` : `/${slug}-Phone-Number/`;
@@ -3829,6 +3964,7 @@ async function handleApi(request, env, url) {
         const number = validPhoneNumber(body.number);
         const slug = validSlug(body.slug || body.country_slug);
         const status = ["saved", "used", "blocked"].includes(body.status) ? body.status : "saved";
+        const srcTag = ["asms", "rsa", "fpn", "receive"].includes(body.source) ? body.source : "";
         if (!number || !slug) return json({ error: "رقم أو بلد غير صحيحة" }, 400);
         const mineCount = await env.DB.prepare("SELECT COUNT(*) AS c FROM saved_numbers WHERE owner_id=?1").bind(user.id).first();
         const already = await env.DB.prepare(
@@ -3839,14 +3975,15 @@ async function handleApi(request, env, url) {
         }
         const now = Date.now();
         await env.DB.prepare(
-          `INSERT INTO saved_numbers(owner_id, number, country_slug, country_name, label, status, created_at, updated_at)
-           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+          `INSERT INTO saved_numbers(owner_id, number, country_slug, country_name, label, status, source, created_at, updated_at)
+           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?8, ?7, ?7)
            ON CONFLICT(owner_id, country_slug, number) DO UPDATE SET
              country_name=CASE WHEN excluded.country_name<>'' THEN excluded.country_name ELSE saved_numbers.country_name END,
              label=CASE WHEN excluded.label<>'' THEN excluded.label ELSE saved_numbers.label END,
+             source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE saved_numbers.source END,
              status=excluded.status, updated_at=excluded.updated_at`
         ).bind(user.id, number, slug, String(body.country_name || "").slice(0, 80),
-          String(body.label || "").slice(0, 80), status, now).run();
+          String(body.label || "").slice(0, 80), status, now, srcTag).run();
         const row = await env.DB.prepare(
           "SELECT * FROM saved_numbers WHERE owner_id=?1 AND country_slug=?2 AND number=?3"
         ).bind(user.id, slug, number).first();
@@ -3871,41 +4008,70 @@ async function handleApi(request, env, url) {
       }
 
       if (url.pathname === "/api/numbers/check" && request.method === "POST") {
-        // Number checker: fresh look at each number, classify by latest
-        // message age / existence, persist result + date per number so
-        // he can compare later (a quiet number may come back in days).
-        if (rateLimited("numcheck:" + user.id, 6, 60_000)) return json({ error: "استنى شوية قبل الفحص التاني" }, 429);
+        // Fast checker: parallel pool, 5-min result cache (force to
+        // bypass), per-number timeout, Uber evidence from the same
+        // inbox fetch. Client sends batches of 5 for live progress.
+        if (rateLimited("numcheck:" + user.id, 40, 60_000)) return json({ error: "استنى شوية قبل الفحص التاني" }, 429);
         const items = Array.isArray(body.numbers) ? body.numbers.slice(0, 30) : [];
         if (!items.length) return json({ error: "مفيش أرقام للفحص" }, 400);
-        const results = [];
-        for (const item of items) {
+        const force = !!body.force;
+        const checkOne = async (item) => {
           const number = validPhoneNumber(item.number);
           const slug = validSlug(item.slug || item.country_slug || "US");
-          const src = ["asms", "rsa", "fpn"].includes(item.source) ? item.source : "";
-          if (!number || !slug) continue;
+          let src = ["asms", "rsa", "fpn"].includes(item.source) ? item.source : "";
+          if (!number || !slug) return null;
+          if (!src) {
+            const row = await env.DB.prepare(
+              "SELECT source FROM saved_numbers WHERE owner_id=?1 AND country_slug=?2 AND number=?3"
+            ).bind(user.id, slug, number).first().catch(() => null);
+            if (row && ["asms", "rsa", "fpn"].includes(row.source)) src = row.source;
+          }
+          if (!force && items.length > 1) {
+            const cached = await smsCacheGet(env, `check-result:${slug}:${number}`, 5 * 60_000);
+            if (cached && cached.uber_status) return { ...cached, from_cache: true };
+          }
           let verdict;
           try {
-            const page = await fetchNumberPage(env, slug, number, 1, 0, src);
+            const page = await Promise.race([
+              fetchNumberPage(env, slug, number, 1, 60_000, src),
+              new Promise((_, rej) => setTimeout(() => rej(new Error("الفحص أخد وقت طويل")), 20_000)),
+            ]);
             verdict = classifyNumberCheck(page);
             verdict.latest_code = page.messages?.[0]?.code || "";
             verdict.last_message_at_text = page.messages?.[0]?.time || "";
             verdict.source = page.source || src || "receive";
+            Object.assign(verdict, page.gated || page.notFound
+              ? { uber_status: "uber_unknown", uber_label: "🚗 Uber: مش قادر أحكم، رسائل الرقم مش مقروءة", evidence: { scanned: 0 } }
+              : classifyUberEvidence(page.messages || []));
           } catch (e) {
             verdict = { status: "unknown", label: "⚠️ الفحص ما كملش: " + (e.message || "خطأ"),
-              age_hours: null, latest_code: "", last_message_at_text: "", source: src };
+              age_hours: null, latest_code: "", last_message_at_text: "", source: src,
+              uber_status: "uber_unknown", uber_label: "🚗 Uber: مش قادر أحكم، الفحص ما كملش", evidence: { scanned: 0 } };
           }
           verdict.number = number; verdict.country_slug = slug; verdict.checked_at = Date.now();
           await smsCacheSet(env, `check-result:${slug}:${number}`, verdict);
           await env.DB.prepare(
             `UPDATE saved_numbers SET check_status=?1, check_at=?2, check_detail=?3,
+               uber_status=?9, uber_at=?2, uber_detail=?10,
+               source=CASE WHEN ?11<>'' THEN ?11 ELSE source END,
                last_message_at_text=CASE WHEN ?4<>'' THEN ?4 ELSE last_message_at_text END,
                latest_code=CASE WHEN ?5<>'' THEN ?5 ELSE latest_code END
              WHERE owner_id=?6 AND country_slug=?7 AND number=?8`
           ).bind(verdict.status, verdict.checked_at, verdict.label,
-            verdict.last_message_at_text, verdict.latest_code, user.id, slug, number)
+            verdict.last_message_at_text, verdict.latest_code, user.id, slug, number,
+            verdict.uber_status || "", verdict.uber_label || "",
+            ["asms", "rsa", "fpn"].includes(verdict.source) ? verdict.source : "")
             .run().catch(() => {});
-          results.push(verdict);
-        }
+          return verdict;
+        };
+        const results = [];
+        const queue = [...items];
+        await Promise.all(Array.from({ length: Math.min(5, queue.length) }, async () => {
+          while (queue.length) {
+            const v = await checkOne(queue.shift());
+            if (v) results.push(v);
+          }
+        }));
         const rank = { active: 0, slow: 1, quiet: 2, gated: 3, unknown: 4, gone: 5 };
         results.sort((a, b) => (rank[a.status] - rank[b.status])
           || ((a.age_hours ?? 1e9) - (b.age_hours ?? 1e9)));
