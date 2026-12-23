@@ -211,6 +211,9 @@ function ensureDb(env) {
         "CREATE INDEX IF NOT EXISTS idx_addresses_owner ON addresses(owner_id)",
         "ALTER TABLE messages ADD COLUMN owner_id INTEGER",
         "ALTER TABLE messages ADD COLUMN translated_text TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE saved_numbers ADD COLUMN check_status TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE saved_numbers ADD COLUMN check_at INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE saved_numbers ADD COLUMN check_detail TEXT NOT NULL DEFAULT ''",
       ]) {
         try { await env.DB.prepare(sql).run(); } catch { /* already exists */ }
       }
@@ -745,6 +748,7 @@ export function parseAsmsMessages(html, now = Date.now()) {
     messages.push({
       sender: sender || "SMS",
       time: timeMatch ? relativeTimeText(timeMatch[1], now) : "",
+      ts: timeMatch ? Date.parse(timeMatch[1]) || 0 : 0,
       text, code: extractSmsCode(text),
     });
   }
@@ -769,6 +773,7 @@ export const ASMS_COUNTRIES = {
   cz: { slug: "Czech", name: "Czech" }, hu: { slug: "Hungary", name: "Hungary" },
   ro: { slug: "Romania", name: "Romania" }, ua: { slug: "Ukraine", name: "Ukraine" },
   ru: { slug: "Russia", name: "Russia" }, tr: { slug: "Turkey", name: "Turkey" },
+  in: { slug: "International", name: "International" }, au: { slug: "Australia", name: "Australia" },
 };
 const ASMS_SLUG_TO_ISO = Object.fromEntries(
   Object.entries(ASMS_COUNTRIES).map(([iso, c]) => [c.slug.toLowerCase(), iso === "uk" ? "gb" : iso]));
@@ -806,13 +811,16 @@ export function parseAsmsCountries(html) {
   let m;
   while ((m = re.exec(String(html || "")))) {
     const iso = m[1].toLowerCase();
-    const known = ASMS_COUNTRIES[iso];
-    if (!known || seen.has(known.slug)) continue;
-    seen.add(known.slug);
-    const inner = stripTags(m[2]).replace(/\s+/g, " ");
+    const inner = stripTags(m[2]).replace(/\s+/g, " ").trim();
     const count = (inner.match(/([\d,]+)\s*(?:numbers?)?\s*$/i) || [])[1];
-    out.push({ slug: known.slug, name: known.name, iso,
-      count: count ? Number(count.replaceAll(",", "")) : null, source: "asms" });
+    const numCount = count ? Number(count.replaceAll(",", "")) : null;
+    if (!numCount) continue; // hide empty countries (only non-empty shown)
+    const known = ASMS_COUNTRIES[iso];
+    const name = known?.name || inner.replace(/[\d,]+\s*(?:numbers?)?\s*$/i, "").trim() || iso.toUpperCase();
+    const slug = known?.slug || name.replace(/[^A-Za-z]/g, "");
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({ slug, name, iso, count: numCount, source: "asms" });
   }
   if (out.length) return out;
   // Fallback: derive countries present on the first numbers page.
@@ -823,7 +831,166 @@ export function parseAsmsCountries(html) {
       iso: asmsIsoForSlug(n.country_slug), count: 0, source: "asms" };
     cur.count++; bySlug.set(n.country_slug, cur);
   }
-  return [...bySlug.values()];
+  return [...bySlug.values()].filter((c) => c.count > 0);
+}
+
+
+// ---------- Extra readable sources (2026-12-23) ----------
+// receive-sms.app: ~27 countries / ~8k numbers, messages readable with
+// no account (verified live). freephonenum.com: US+CA only, readable.
+// Merged with asms.ai into one «أرقام مقروءة» view; empty countries hidden.
+export const RSA_SLUG_MAP = {
+  "finland": ["Finland", "Finland"], "united-kingdom": ["UK", "United Kingdom"],
+  "united-states": ["US", "United States"], "south-africa": ["SouthAfrica", "South Africa"],
+  "hong-kong": ["HongKong", "Hong Kong"], "czechia": ["Czech", "Czechia"],
+  "international": ["International", "International"],
+};
+export function rsaSlugFor(slug) {
+  const hit = Object.entries(RSA_SLUG_MAP).find(([, [s]]) => s.toLowerCase() === String(slug).toLowerCase());
+  if (hit) return hit[0];
+  return String(slug || "").toLowerCase();
+}
+export function parseRsaCountries(html) {
+  const out = []; const seen = new Set();
+  const re = /href=["'](?:https?:\/\/receive-sms\.app)?\/country\/([a-z-]+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const rsaSlug = m[1];
+    if (seen.has(rsaSlug)) continue;
+    const inner = stripTags(m[2]).replace(/\s+/g, " ").trim();
+    const count = (inner.match(/([\d,]+)\s*$/) || [])[1];
+    const numCount = count ? Number(count.replaceAll(",", "")) : null;
+    if (!numCount) continue; // hide empty
+    seen.add(rsaSlug);
+    const [slug, name] = RSA_SLUG_MAP[rsaSlug]
+      || [rsaSlug.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(""),
+          inner.replace(/[\d,]+\s*$/, "").replace(/^🌐\s*/, "").trim() || rsaSlug];
+    out.push({ slug, name, rsa_slug: rsaSlug, count: numCount, source: "rsa" });
+  }
+  return out;
+}
+export function parseRsaNumbers(html, slug, name) {
+  const out = []; const seen = new Set();
+  const re = /href=["'](?:https?:\/\/receive-sms\.app)?\/number\/(\d{5,15})["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    if (seen.has(m[1])) continue;
+    seen.add(m[1]);
+    const inner = stripTags(m[2]).replace(/\s+/g, " ");
+    const time = (inner.match(/(\d+\s*[smhdw]\s*ago|just now)/i) || [])[1] || "";
+    out.push({ number: m[1], country_slug: slug, country_name: name || slug,
+      message_count: null, source: "rsa",
+      last_message_at_text: time.replace(/^(\d+)\s*([smhdw])\s*ago$/i,
+        (_, n, u) => `${n} ${{ s: "seconds", m: "minutes", h: "hours", d: "days", w: "weeks" }[u.toLowerCase()]} ago`) });
+  }
+  return out;
+}
+export function parseRsaMessages(html, now = Date.now()) {
+  const messages = [];
+  const push = (sender, iso, text) => {
+    const clean = stripTags(text || "");
+    if (!clean) return;
+    messages.push({
+      sender: stripTags(sender || "") || "SMS",
+      time: iso ? relativeTimeText(iso, now) : "",
+      ts: iso ? Date.parse(iso) || 0 : 0,
+      text: clean, code: extractSmsCode(clean),
+    });
+  };
+  // Latest message card.
+  const latest = String(html || "").split(/<div class="rounded-2xl border bg-surface p-5/)[1] || "";
+  push((latest.match(/<span class="font-semibold text-ink">([^<]+)<\/span>/i) || [])[1],
+    (latest.match(/<time[^>]*dateTime="([^"]+)"/i) || [])[1],
+    (latest.match(/<p class="mt-3[^"]*">([\s\S]*?)<\/p>/i) || [])[1]);
+  // Older messages list.
+  for (const li of String(html || "").split(/<li class="rounded-card/).slice(1)) {
+    push((li.match(/<span class="truncate font-semibold text-ink">([^<]+)<\/span>/i) || [])[1],
+      (li.match(/<time[^>]*dateTime="([^"]+)"/i) || [])[1],
+      (li.match(/<p class="mt-1\.5[^"]*">([\s\S]*?)<\/p>/i) || [])[1]);
+  }
+  return messages;
+}
+export function parseFpnNumbers(html, slug, name) {
+  const out = []; const seen = new Set();
+  const re = /href=["']\/(us|ca)\/receive-sms\/(\d{10})["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const number = "1" + m[2];
+    if (seen.has(number)) continue;
+    seen.add(number);
+    out.push({ number, country_slug: slug, country_name: name,
+      message_count: null, last_message_at_text: "", source: "fpn" });
+  }
+  return out;
+}
+export function parseFpnMessages(html) {
+  const messages = [];
+  const blocks = String(html || "").split(/<div class="msg"/).slice(1);
+  for (const block of blocks) {
+    const senderMatch = block.match(/<span class="font-bold text-sm">([^<]+)<\/span>/i);
+    const textMatch = block.match(/js-msgtext">([\s\S]*?)<\/div>/i);
+    if (!textMatch) continue;
+    const text = stripTags(textMatch[1]);
+    if (!text) continue;
+    messages.push({ sender: senderMatch ? stripTags(senderMatch[1]) : "SMS",
+      time: "", ts: 0, text, code: extractSmsCode(text) });
+  }
+  return messages;
+}
+// Merge country lists from readable sources: sum counts, drop empty,
+// biggest first. Each entry keeps which sources feed it.
+export function mergeCountries(lists) {
+  const bySlug = new Map();
+  for (const list of lists) {
+    for (const c of list || []) {
+      if (!c.count) continue;
+      const cur = bySlug.get(c.slug) || { slug: c.slug, name: c.name, count: 0, sources: [] };
+      cur.count += c.count;
+      if (!cur.sources.includes(c.source)) cur.sources.push(c.source);
+      bySlug.set(c.slug, cur);
+    }
+  }
+  return [...bySlug.values()].sort((a, b) => b.count - a.count);
+}
+export function dedupeNumbers(lists) {
+  const seen = new Set(); const out = [];
+  for (const list of lists) for (const n of list || []) {
+    if (seen.has(n.number)) continue;
+    seen.add(n.number); out.push(n);
+  }
+  return out;
+}
+// ---------- Number checker (Eslam: «اداة فحص لفحص الأرقام») ----------
+// A number can come back after days, sit quiet for a month, or be
+// deleted from the source. Classify by latest-message age + existence.
+export function ageHoursFromText(text) {
+  const t = String(text || "").toLowerCase();
+  if (/just now/.test(t)) return 0;
+  const m = t.match(/(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago/);
+  if (!m) return null;
+  const mult = { second: 1 / 3600, minute: 1 / 60, hour: 1, day: 24, week: 168, month: 720, year: 8760 };
+  return Number(m[1]) * mult[m[2]];
+}
+export function classifyNumberCheck(result, now = Date.now()) {
+  if (!result || result.notFound) {
+    return { status: "gone", label: "❌ مش موجود عند المصدر، غالبًا اتمسح", age_hours: null };
+  }
+  if (result.gated) {
+    return { status: "gated", label: "🔒 موجود بس رسائله محجوبة", age_hours: null };
+  }
+  const msgs = result.messages || [];
+  if (!msgs.length) {
+    return { status: "quiet", label: "💤 موجود بس مفيش رسائل لسه، ممكن يشتغل بعدين", age_hours: null };
+  }
+  const first = msgs[0];
+  let age = first.ts ? Math.max(0, (now - first.ts) / 3600_000) : ageHoursFromText(first.time);
+  if (age == null) age = 0;
+  const ageText = age < 1 ? "من أقل من ساعة"
+    : age < 24 ? `من ${Math.round(age)} ساعة`
+    : age < 48 ? "من يوم" : `من ${Math.round(age / 24)} يوم`;
+  if (age <= 48) return { status: "active", label: `✅ شغال، آخر رسالة ${ageText}`, age_hours: age };
+  if (age <= 24 * 14) return { status: "slow", label: `🟡 هادي، آخر رسالة ${ageText}، ممكن يرجع يشتغل`, age_hours: age };
+  return { status: "quiet", label: `💤 ساكت، آخر رسالة ${ageText}، ممكن يرجع بعد أيام أو يقعد شهر`, age_hours: age };
 }
 
 // Safe diagnostic from a login POST response: page title + visible
@@ -955,8 +1122,16 @@ async function smsLogin(env) {
   const debug = { at: Date.now(), account: !!account, steps: [] };
   if (!account) { await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug)); return ""; }
   const jar = new Map();
-  const baseHeaders = { "user-agent": SMS_UA, "accept": "text/html,application/xhtml+xml,application/json",
-    "accept-language": "en-US,en;q=0.9", "origin": SMS_BASE };
+  // Full browser-like headers (Gemini/ChatGPT diagnosis: datacenter-IP
+  // bot checks + fingerprinting are the likeliest login blockers; match
+  // the manual browser request as closely as fetch allows, and resend
+  // every GET cookie with the POST via the jar).
+  const baseHeaders = { "user-agent": SMS_UA,
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": "en-US,en;q=0.9", "origin": SMS_BASE,
+    "sec-fetch-dest": "document", "sec-fetch-mode": "navigate",
+    "sec-fetch-site": "same-origin", "sec-fetch-user": "?1",
+    "upgrade-insecure-requests": "1" };
   const post = async (url, body, contentType) => {
     let current = url, method = "POST", payload = body;
     for (let hop = 0; hop < 5; hop++) {
@@ -1085,6 +1260,36 @@ async function fetchAsmsPage(path) {
   }
   return { status: res.status, html: (await res.text()).slice(0, 2_000_000) };
 }
+async function fetchReadablePage(host, path) {
+  const res = await fetch(`https://${host}` + path, {
+    signal: AbortSignal.timeout(15000),
+    headers: { "user-agent": SMS_UA, "accept": "text/html", "accept-language": "en-US,en;q=0.9" },
+    redirect: "follow",
+  });
+  const finalHost = new URL(res.url).hostname;
+  if (finalHost !== host && !finalHost.endsWith("." + host)) {
+    throw Object.assign(new Error("مصدر الأرقام حوّل الطلب لمكان غير متوقع"), { status: 502 });
+  }
+  return { status: res.status, html: (await res.text()).slice(0, 2_000_000) };
+}
+async function fetchRsaMessages(number) {
+  try {
+    const { status, html } = await fetchReadablePage("receive-sms.app", `/number/${number}`);
+    if (status === 404) return null;
+    const messages = parseRsaMessages(html);
+    return messages.length ? messages : null;
+  } catch { return null; }
+}
+async function fetchFpnMessages(slug, number) {
+  const cc = slug === "Canada" ? "ca" : "us";
+  const local = number.startsWith("1") && number.length === 11 ? number.slice(1) : number;
+  try {
+    const { status, html } = await fetchReadablePage("freephonenum.com", `/${cc}/receive-sms/${local}`);
+    if (status === 404) return null;
+    const messages = parseFpnMessages(html);
+    return messages.length ? messages : null;
+  } catch { return null; }
+}
 async function fetchAsmsMessages(number) {
   try {
     const { status, html } = await fetchAsmsPage(`/number/${number}`);
@@ -1098,6 +1303,16 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, s
   const key = `messages:v2:${source || "auto"}:${slug}:${number}:${page}`;
   const cached = await smsCacheGet(env, key, maxAgeMs);
   if (cached) return cached;
+  if ((source === "rsa" || source === "fpn") && page === 1) {
+    const messages = source === "rsa"
+      ? await fetchRsaMessages(number) : await fetchFpnMessages(slug, number);
+    const result = messages
+      ? { valid: true, messages, source }
+      : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على مصدر الأرقام المقروءة" };
+    await smsCacheSet(env, key, result);
+    await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid, notFound: !!result.notFound });
+    return result;
+  }
   if (source === "asms" && page === 1) {
     // Opened from the asms browse list: read its inbox directly, no
     // receive-sms.cc round-trip and no login needed.
@@ -1127,16 +1342,26 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, s
   if (isNumberNotFound(html, status)) {
     // Not on receive-sms.cc may still be live on asms (saved asms numbers
     // reopen without a source tag): try it before declaring 404/blocking.
-    const fallback = page === 1 ? await fetchAsmsMessages(number) : null;
+    let fallback = page === 1 ? await fetchAsmsMessages(number) : null;
+    let fbSource = "asms";
+    if (!fallback && page === 1) { fallback = await fetchRsaMessages(number); fbSource = "rsa"; }
+    if (!fallback && page === 1 && (slug === "US" || slug === "Canada")) {
+      fallback = await fetchFpnMessages(slug, number); fbSource = "fpn";
+    }
     result = fallback
-      ? { valid: true, messages: fallback, source: "asms" }
+      ? { valid: true, messages: fallback, source: fbSource }
       : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على الموقع" };
   } else if (isGatedMessages(messages)) {
     // Still gated (no saved account yet, or login failed): fall back to
     // the same public pool on asms.ai so codes stay readable.
-    const fallback = page === 1 ? await fetchAsmsMessages(number) : null;
+    let fallback = page === 1 ? await fetchAsmsMessages(number) : null;
+    let fbSource = "asms";
+    if (!fallback && page === 1) { fallback = await fetchRsaMessages(number); fbSource = "rsa"; }
+    if (!fallback && page === 1 && (slug === "US" || slug === "Canada")) {
+      fallback = await fetchFpnMessages(slug, number); fbSource = "fpn";
+    }
     if (fallback) {
-      result = { valid: true, messages: fallback, source: "asms" };
+      result = { valid: true, messages: fallback, source: fbSource };
     } else {
       result = { valid: true, gated: true, messages: messages.map((m) => ({
         ...m, code: "",
@@ -1829,7 +2054,7 @@ input,select{border-radius:16px;
         <button class="secondary small" id="soundBtn" onclick="toggleSound()">🔔 الصوت شغال</button>
       </div>
       <div class="row" style="margin-bottom:6px">
-        <button class="secondary small numSource" data-source="asms" onclick="setNumSource('asms')">✅ أرقام مقروءة</button>
+        <button class="secondary small numSource" data-source="readable" onclick="setNumSource('readable')">✅ كل الأرقام المقروءة</button>
         <button class="secondary small numSource" data-source="receive" onclick="setNumSource('receive')">المصدر القديم</button>
         <span class="muted" id="numSourceNote"></span>
       </div>
@@ -1845,6 +2070,14 @@ input,select{border-radius:16px;
         <div class="card hidden" id="browseCard">
           <div class="row"><button class="secondary small" onclick="backToCountries()">→ البلاد</button>
           <h2 style="margin:0" id="browseTitle">الأرقام</h2></div>
+          <div class="row" style="margin:10px 0">
+            <button class="secondary small" onclick="checkNumbers(numState.browseNumbers,this)">🔍 افحص أرقام الصفحة دي</button>
+            <select id="checkFilter" onchange="numState.checkFilter=this.value;renderBrowseNumbers();renderSavedNumbers()">
+              <option value="all">كل الحالات</option><option value="active">✅ شغال بس</option>
+              <option value="slow">🟡 هادي</option><option value="quiet">💤 ساكت</option>
+              <option value="gone">❌ مش موجود</option>
+            </select>
+          </div>
           <div id="browseNumbers" class="numGrid"></div>
           <div class="row" style="margin-top:12px">
             <button class="secondary small" onclick="browsePage(-1)">السابق</button>
@@ -1869,7 +2102,8 @@ input,select{border-radius:16px;
       </div>
 
       <div id="numtab-saved" class="numPane hidden">
-        <div class="row"><button class="secondary small" onclick="refreshSavedNumbers(true)">🔄 فحص الرسائل الجديدة</button></div>
+        <div class="row"><button class="secondary small" onclick="refreshSavedNumbers(true)">🔄 فحص الرسائل الجديدة</button>
+        <button class="secondary small" onclick="checkNumbers(numState.saved,this)">🔍 افحص المحفوظة كلها</button></div>
         <div id="savedNumbers" class="numGrid" style="margin-top:10px"></div>
       </div>
 
@@ -2653,7 +2887,7 @@ async function testPush(){
 try{pushShowCode=localStorage.getItem("rdb-push-show-code")==="1"}catch(e){}
 
 // ---------- Numbers UI ----------
-var numState={tab:"browse",source:"asms",countries:[],browseSlug:"",browseName:"",browsePage:1,candidates:[],saved:[],blocked:[],current:null,messages:[],msgTimer:null,pollTimer:null,audio:null,translations:{}};
+var numState={tab:"browse",source:"readable",checks:{},browseNumbers:[],checkFilter:"all",countries:[],browseSlug:"",browseName:"",browsePage:1,candidates:[],saved:[],blocked:[],current:null,messages:[],msgTimer:null,pollTimer:null,audio:null,translations:{}};
 function soundOn(){try{return localStorage.getItem("rdb-num-sound")!=="0"}catch(e){return true}}
 function renderSoundBtn(){var b=$("soundBtn");if(b)b.textContent=soundOn()?"🔔 الصوت شغال":"🔕 الصوت مقفول"}
 function toggleSound(){try{localStorage.setItem("rdb-num-sound",soundOn()?"0":"1")}catch(e){}renderSoundBtn();if(soundOn())beep()}
@@ -2702,8 +2936,9 @@ async function loadNumbers(){
 function renderNumSource(){
   document.querySelectorAll(".numSource").forEach(function(b){
     b.classList.toggle("active",b.getAttribute("data-source")===numState.source)});
-  $("numSourceNote").textContent=numState.source==="asms"
-    ?"رسائلها بتتقرأ على طول من غير حساب":"رسائلها ممكن تكون محجوبة لحد تسجيل الدخول";
+  $("numSourceNote").textContent=numState.source==="readable"
+    ?"أرقام من كذا مصدر مدمجة، رسائلها بتتقرأ على طول من غير حساب، والبلاد الفاضية مخفية"
+    :"رسائلها ممكن تكون محجوبة لحد تسجيل الدخول";
 }
 function setNumSource(source){
   if(numState.source===source)return;
@@ -2740,11 +2975,20 @@ async function browseCountry(slug,name,page){
   $("browseNumbers").innerHTML='<p class="muted">بيجيب الأرقام…</p>';
   try{
     var d=await api("/api/numbers/browse?slug="+encodeURIComponent(slug)+"&page="+numState.browsePage+"&source="+numState.source);
-    $("browseNumbers").innerHTML=d.numbers.length?d.numbers.map(function(n){
-      return numberCardHtml({number:n.number,country_slug:slug,country_name:numState.browseName,source:n.source||numState.source,
-        last_message_at_text:n.last_message_at_text,message_count:n.message_count});
-    }).join(""):'<p class="muted">مفيش أرقام في الصفحة دي.</p>';
+    numState.browseNumbers=(d.numbers||[]).map(function(n){
+      return {number:n.number,country_slug:slug,country_name:numState.browseName,source:n.source||"",
+        last_message_at_text:n.last_message_at_text,message_count:n.message_count}});
+    renderBrowseNumbers();
   }catch(e){$("browseNumbers").innerHTML='<p class="muted">'+esc(e.message)+'</p>'}
+}
+function renderBrowseNumbers(){
+  var list=numState.browseNumbers.filter(function(n){
+    if(numState.checkFilter==="all")return true;
+    var c=numState.checks[n.country_slug+":"+n.number];
+    return c&&c.status===numState.checkFilter;
+  });
+  $("browseNumbers").innerHTML=list.length?list.map(numberCardHtml).join("")
+    :'<p class="muted">مفيش أرقام مطابقة. افحص الأول عشان تظهر الحالات.</p>';
 }
 function browsePage(delta){
   var next=Math.max(1,numState.browsePage+delta);
@@ -2754,6 +2998,31 @@ function savedRecordFor(number,slug){
   return numState.saved.concat(numState.blocked).find(function(r){
     return r.number===number&&r.country_slug===slug&&(me.role!=="admin"||r.owner_id===me.id);
   });
+}
+function checkLineHtml(n,rec){
+  var c=numState.checks[n.country_slug+":"+n.number];
+  if(c)return '<div class="meta" style="margin-top:6px">'+esc(c.label)
+    +' · اتفحص '+new Date(c.checked_at).toLocaleString("ar-EG")+'</div>';
+  if(rec&&rec.check_status&&rec.check_at)return '<div class="meta" style="margin-top:6px">'
+    +esc(rec.check_detail||rec.check_status)+' · آخر فحص '
+    +new Date(Number(rec.check_at)).toLocaleString("ar-EG")+'</div>';
+  return "";
+}
+async function checkNumbers(list,btn){
+  list=(list||[]).slice(0,30);
+  if(!list.length){toast("مفيش أرقام للفحص");return}
+  if(btn){btn.disabled=true;btn.textContent="بيفحص…"}
+  numStatus("بيفحص "+list.length+" رقم واحد واحد…");
+  try{
+    var d=await api("/api/numbers/check",{method:"POST",body:JSON.stringify({numbers:list.map(function(n){
+      return {number:n.number,slug:n.country_slug,source:n.source||""}})})});
+    (d.results||[]).forEach(function(r){numState.checks[r.country_slug+":"+r.number]=r});
+    var active=(d.results||[]).filter(function(r){return r.status==="active"}).length;
+    numStatus("خلص الفحص: "+active+" شغال من "+(d.results||[]).length
+      +"، والنتائج اتحفظت بتاريخها. الساكت ممكن يرجع يشتغل بعد أيام، افحصه تاني وقتها.");
+    renderBrowseNumbers();loadSavedNumbers();
+  }catch(e){numStatus(e.message);toast(e.message)}
+  if(btn){btn.disabled=false;btn.textContent="🔍 افحص تاني"}
 }
 function numberCardHtml(n){
   var rec=n.id?n:savedRecordFor(n.number,n.country_slug);
@@ -2772,10 +3041,12 @@ function numberCardHtml(n){
     +'<div class="numBig" style="margin:8px 0">+'+esc(n.number)+'</div>'
     +'<div class="meta">'+esc(n.last_message_at_text||(rec&&rec.last_message_at_text)||"")
     +(n.message_count!=null?" · "+n.message_count+" رسالة":"")+'</div>'
+    +checkLineHtml(n,rec)
     +codeChipHtml(code)
     +'<div class="row" style="margin-top:10px">'
     +'<button class="small"'+attrs+' onclick="openNumber(this.dataset.number,this.dataset.slug,this.dataset.name,this.dataset.source)">فتح الرسائل</button>'
     +'<button class="secondary small" data-number="'+esc(n.number)+'" onclick="copyText(this.dataset.number)">📋 نسخ الرقم</button>'
+    +'<button class="secondary small"'+attrs+' onclick="checkNumbers([{number:this.dataset.number,country_slug:this.dataset.slug,source:this.dataset.source}],this)">🔍 افحص</button>'
     +(status!=="blocked"
       ?'<button class="secondary small"'+attrs+' onclick="saveNumber(this.dataset)">'+(rec?"تسمية":"حفظ / تسمية")+'</button>'
        +'<button class="secondary small"'+attrs+' data-status="used" onclick="setNumberStatus(this.dataset,this.dataset.status)">استخدمته</button>'
@@ -2814,6 +3085,16 @@ async function loadSavedNumbers(){
   }catch(e){toast(e.message)}
 }
 function renderSavedNumbers(){
+  var rank={active:0,slow:1,quiet:2,gated:3,unknown:4,gone:5};
+  var sorted=numState.saved.slice().sort(function(a,b){
+    var ca=numState.checks[a.country_slug+":"+a.number],cb=numState.checks[b.country_slug+":"+b.number];
+    var ra=rank[(ca&&ca.status)||a.check_status]??9,rb=rank[(cb&&cb.status)||b.check_status]??9;
+    return ra-rb;
+  }).filter(function(r){
+    if(numState.checkFilter==="all")return true;
+    var c=numState.checks[r.country_slug+":"+r.number];
+    return ((c&&c.status)||r.check_status)===numState.checkFilter;
+  });
   var group=function(list){
     if(me.role!=="admin")return list.map(numberCardHtml).join("");
     var groups={},order=[];
@@ -2822,7 +3103,7 @@ function renderSavedNumbers(){
       return '<h3 class="groupHead" style="grid-column:1/-1">👤 '+esc(k)+' ('+groups[k].length+')</h3>'+groups[k].map(numberCardHtml).join("");
     }).join("");
   };
-  $("savedNumbers").innerHTML=numState.saved.length?group(numState.saved)
+  $("savedNumbers").innerHTML=sorted.length?group(sorted)
     :'<p class="muted">لسه مفيش أرقام محفوظة. ولّد أو تصفح واحفظ اللي يعجبك.</p>';
   $("blockedNumbers").innerHTML=numState.blocked.length?group(numState.blocked)
     :'<p class="muted">مفيش أرقام محظورة.</p>';
@@ -3363,14 +3644,27 @@ async function handleApi(request, env, url) {
       }
 
       if (url.pathname === "/api/numbers/countries" && request.method === "GET") {
-        const source = url.searchParams.get("source") === "asms" ? "asms" : "receive";
-        const cacheKey = source === "asms" ? "countries:asms" : "countries";
+        const source = url.searchParams.get("source") === "receive" ? "receive" : "readable";
+        const cacheKey = source === "readable" ? "countries:readable:v2" : "countries";
         const cached = await smsCacheGet(env, cacheKey, 6 * 3600_000);
         if (cached) return json({ countries: cached, cached: true, source });
-        const { html } = source === "asms"
-          ? await fetchAsmsPage("/free-phone-numbers")
-          : await fetchSmsSite("/Countries/", env);
-        const countries = source === "asms" ? parseAsmsCountries(html) : parseCountries(html);
+        let countries;
+        if (source === "readable") {
+          // Merge every readable source; a source failing must not sink
+          // the rest. Empty countries are hidden inside the parsers.
+          const lists = await Promise.all([
+            fetchAsmsPage("/free-phone-numbers").then((r) => parseAsmsCountries(r.html)).catch(() => []),
+            fetchReadablePage("receive-sms.app", "/country").then((r) => parseRsaCountries(r.html)).catch(() => []),
+            Promise.resolve([
+              { slug: "US", name: "United States", count: 10, source: "fpn" },
+              { slug: "Canada", name: "Canada", count: 5, source: "fpn" },
+            ]),
+          ]);
+          countries = mergeCountries(lists);
+        } else {
+          const { html } = await fetchSmsSite("/Countries/", env);
+          countries = parseCountries(html).filter((c) => c.count > 0);
+        }
         if (!countries.length) return json({ error: "مش قادر أقرأ قائمة البلاد، يمكن شكل الموقع اتغير" }, 502);
         await smsCacheSet(env, cacheKey, countries);
         return json({ countries, cached: false, source });
@@ -3380,20 +3674,31 @@ async function handleApi(request, env, url) {
         const slug = validSlug(url.searchParams.get("slug"));
         const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
         if (!slug) return json({ error: "بلد غير صحيحة" }, 400);
-        const source = url.searchParams.get("source") === "asms" ? "asms" : "receive";
-        const key = `browse:${source}:${slug}:${page}`;
+        const source = url.searchParams.get("source") === "receive" ? "receive" : "readable";
+        const key = `browse:${source}:v2:${slug}:${page}`;
         const cached = await smsCacheGet(env, key, 10 * 60_000);
         if (cached) return json({ numbers: cached, cached: true, source });
         let numbers;
-        if (source === "asms") {
+        if (source === "readable") {
           const iso = asmsIsoForSlug(slug);
-          if (!iso) return json({ error: "البلد دي مش متاحة في مصدر الأرقام المقروءة" }, 404);
-          const { status, html } = await fetchAsmsPage(`/free-phone-numbers?country=${iso}&page=${page}`);
-          if (status === 404) return json({ error: "البلد أو الصفحة دي مش موجودة" }, 404);
-          numbers = parseAsmsNumbers(html).map((n) => ({
-            ...n, country_slug: slug,
-            country_name: n.country_name || ASMS_COUNTRIES[iso].name,
-          }));
+          const jobs = [];
+          if (iso) jobs.push(fetchAsmsPage(`/free-phone-numbers?country=${iso}&page=${page}`)
+            .then((r) => parseAsmsNumbers(r.html).map((n) => ({
+              ...n, country_slug: slug,
+              country_name: n.country_name || ASMS_COUNTRIES[iso].name,
+            }))).catch(() => []));
+          if (page === 1) {
+            jobs.push(fetchReadablePage("receive-sms.app", `/country/${rsaSlugFor(slug)}`)
+              .then((r) => r.status === 404 ? [] : parseRsaNumbers(r.html, slug, slug)).catch(() => []));
+            if (slug === "US" || slug === "Canada") {
+              const cc = slug === "Canada" ? "ca" : "us";
+              jobs.push(fetchReadablePage("freephonenum.com", `/${cc}`)
+                .then((r) => parseFpnNumbers(r.html, slug, slug === "US" ? "United States" : "Canada"))
+                .catch(() => []));
+            }
+          }
+          numbers = dedupeNumbers(await Promise.all(jobs));
+          if (!numbers.length && page > 1) return json({ error: "مفيش أرقام تانية في البلد دي" }, 404);
         } else {
           const path = page > 1 ? `/${slug}-Phone-Number/Page/${page}` : `/${slug}-Phone-Number/`;
           const { status, html } = await fetchSmsSite(path, env);
@@ -3409,7 +3714,8 @@ async function handleApi(request, env, url) {
         const number = validPhoneNumber(url.searchParams.get("number"));
         const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
         if (!slug || !number) return json({ error: "رقم أو بلد غير صحيحة" }, 400);
-        const source = url.searchParams.get("source") === "asms" ? "asms" : "";
+        const source = ["asms", "rsa", "fpn"].includes(url.searchParams.get("source"))
+          ? url.searchParams.get("source") : "";
         const result = await fetchNumberPage(env, slug, number, page, 30_000, source);
         if (!result.valid) {
           // Mark only the caller's saved copy blocked, and only on a
@@ -3562,6 +3868,48 @@ async function handleApi(request, env, url) {
           "UPDATE saved_numbers SET label=?1, status=?2, updated_at=?3 WHERE id=?4"
         ).bind(label, status, Date.now(), id).run();
         return json({ ok: true });
+      }
+
+      if (url.pathname === "/api/numbers/check" && request.method === "POST") {
+        // Number checker: fresh look at each number, classify by latest
+        // message age / existence, persist result + date per number so
+        // he can compare later (a quiet number may come back in days).
+        if (rateLimited("numcheck:" + user.id, 6, 60_000)) return json({ error: "استنى شوية قبل الفحص التاني" }, 429);
+        const items = Array.isArray(body.numbers) ? body.numbers.slice(0, 30) : [];
+        if (!items.length) return json({ error: "مفيش أرقام للفحص" }, 400);
+        const results = [];
+        for (const item of items) {
+          const number = validPhoneNumber(item.number);
+          const slug = validSlug(item.slug || item.country_slug || "US");
+          const src = ["asms", "rsa", "fpn"].includes(item.source) ? item.source : "";
+          if (!number || !slug) continue;
+          let verdict;
+          try {
+            const page = await fetchNumberPage(env, slug, number, 1, 0, src);
+            verdict = classifyNumberCheck(page);
+            verdict.latest_code = page.messages?.[0]?.code || "";
+            verdict.last_message_at_text = page.messages?.[0]?.time || "";
+            verdict.source = page.source || src || "receive";
+          } catch (e) {
+            verdict = { status: "unknown", label: "⚠️ الفحص ما كملش: " + (e.message || "خطأ"),
+              age_hours: null, latest_code: "", last_message_at_text: "", source: src };
+          }
+          verdict.number = number; verdict.country_slug = slug; verdict.checked_at = Date.now();
+          await smsCacheSet(env, `check-result:${slug}:${number}`, verdict);
+          await env.DB.prepare(
+            `UPDATE saved_numbers SET check_status=?1, check_at=?2, check_detail=?3,
+               last_message_at_text=CASE WHEN ?4<>'' THEN ?4 ELSE last_message_at_text END,
+               latest_code=CASE WHEN ?5<>'' THEN ?5 ELSE latest_code END
+             WHERE owner_id=?6 AND country_slug=?7 AND number=?8`
+          ).bind(verdict.status, verdict.checked_at, verdict.label,
+            verdict.last_message_at_text, verdict.latest_code, user.id, slug, number)
+            .run().catch(() => {});
+          results.push(verdict);
+        }
+        const rank = { active: 0, slow: 1, quiet: 2, gated: 3, unknown: 4, gone: 5 };
+        results.sort((a, b) => (rank[a.status] - rank[b.status])
+          || ((a.age_hours ?? 1e9) - (b.age_hours ?? 1e9)));
+        return json({ results });
       }
 
       if (url.pathname === "/api/numbers/refresh" && request.method === "POST") {
