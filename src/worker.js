@@ -1224,6 +1224,56 @@ export function parseLoginForm(html) {
     hasPassword: inputs.some((i) => i.type === "password") };
 }
 
+
+// Accept whatever the admin can copy: a bare "name=value; ..." string, a
+// full "Cookie: ..." header from DevTools Network tab, a Set-Cookie line
+// with attributes, or a JSON export from a cookie extension. Returns a
+// clean Cookie header value or "" if nothing usable. Exported for tests.
+export function normalizeCookieInput(raw) {
+  let text = String(raw || "").trim().slice(0, 8000);
+  if (!text) return "";
+  text = text.replace(/^cookie:\s*/i, "").replace(/^set-cookie:\s*/i, "");
+  const pairs = new Map();
+  const attrs = new Set(["expires","path","domain","secure","httponly","samesite","max-age","priority","partitioned"]);
+  const add = (name, value) => {
+    name = String(name || "").trim(); value = String(value ?? "").trim().replace(/^"|"$/g, "");
+    if (/^[A-Za-z0-9_\-.]+$/.test(name) && value && !attrs.has(name.toLowerCase())) pairs.set(name, value);
+  };
+  if (text.startsWith("[") || text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of list) {
+        if (item && typeof item === "object" && item.name) add(item.name, item.value);
+        else if (item && typeof item === "object") for (const [k, v] of Object.entries(item)) add(k, v);
+      }
+    } catch { /* fall through to text parsing */ }
+  }
+  if (!pairs.size) {
+    for (const part of text.split(/[;\n]/)) {
+      const eq = part.indexOf("=");
+      if (eq > 0) add(part.slice(0, eq), part.slice(eq + 1));
+    }
+  }
+  return [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+// Probe a session cookie against a known gated Finland number page.
+// Returns "ok" (messages readable), "expired" (still gated), or
+// "unknown" (network/blocked — cannot judge).
+async function testSmsSession(env, cookie) {
+  try {
+    const { status, html } = await fetchSmsSite("/Finland-Phone-Number/3584573988999", env, cookie);
+    if (status === 404) return "unknown";
+    const messages = parseNumberMessages(html);
+    if (!messages.length) return "unknown";
+    return isGatedMessages(messages) ? "expired" : "ok";
+  } catch { return "unknown"; }
+}
+async function saveSessionHealth(env, status) {
+  await smsSecretSet(env, "sms_session_health", JSON.stringify({ status, at: Date.now() }));
+}
+
 // Log in to receive-sms.cc with the saved account and cache the session
 // cookie in worker_secrets. Tries the HTML form first, then JSON API
 // shapes, following redirects manually so cookies from every hop are
@@ -1279,6 +1329,11 @@ async function smsLogin(env) {
     const pageHtml = (await pageRes.text()).slice(0, 500_000);
     const form = parseLoginForm(pageHtml);
     debug.steps.push(`GET /auth/login -> ${pageRes.status} form=${form.hasPassword ? "password" : "none"} action=${form.action || "(self)"} inputs=${form.inputs.map((i) => i.name).join(",")}`);
+    debug.page = {
+      scripts: [...pageHtml.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map((m) => m[1]).slice(0, 12),
+      captcha: /captcha|turnstile|hcaptcha|recaptcha/i.test(pageHtml),
+      csrf_meta: /csrf/i.test(pageHtml),
+    };
     const anonCookies = new Set(jar.keys());
     if (form.hasPassword) {
       let action = form.action || "/auth/login";
@@ -1296,6 +1351,26 @@ async function smsLogin(env) {
         await post(action, fields.toString(), "application/x-www-form-urlencoded");
       }
     }
+    // Multipart shape (some PHP/Laravel forms reject urlencoded), only
+    // if the urlencoded attempt produced no new cookie.
+    if (form.hasPassword && ![...jar.keys()].some((k) => !anonCookies.has(k))) {
+      let action = form.action || "/auth/login";
+      if (!/^https?:\/\//i.test(action)) action = SMS_BASE + (action.startsWith("/") ? action : "/" + action);
+      if (new URL(action).hostname === "receive-sms.cc" || new URL(action).hostname.endsWith(".receive-sms.cc")) {
+        const fd = new FormData();
+        for (const input of form.inputs) {
+          if (input.type === "hidden") fd.set(input.name, input.value);
+          else if (input.type === "password" || /pass/i.test(input.name)) fd.set(input.name, account.password);
+          else if (input.type === "email" || /mail|user|login/i.test(input.name)) fd.set(input.name, account.email);
+          else if (input.type === "checkbox") fd.set(input.name, input.value || "on");
+        }
+        const boundary = "----rdb" + Math.random().toString(16).slice(2);
+        let payload = "";
+        for (const [k, v] of fd.entries()) payload += `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+        payload += `--${boundary}--\r\n`;
+        await post(action, payload, `multipart/form-data; boundary=${boundary}`);
+      }
+    }
     // JSON API shapes, only if the form produced no new cookie.
     if (![...jar.keys()].some((k) => !anonCookies.has(k))) {
       for (const path of ["/api/auth/login", "/auth/login", "/api/login"]) {
@@ -1307,7 +1382,10 @@ async function smsLogin(env) {
     debug.new_cookies = [...jar.keys()].filter((k) => !anonCookies.has(k));
     // Only overwrite the stored session on a genuinely new cookie, so a
     // failed auto-login never destroys a manually saved browser session.
-    if (cookie && debug.new_cookies.length) await smsSecretSet(env, "sms_session", cookie);
+    if (cookie && debug.new_cookies.length) {
+      await smsSecretSet(env, "sms_session", cookie);
+      await saveSessionHealth(env, "ok");
+    }
     await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug));
     return cookie;
   } catch (e) {
@@ -1386,6 +1464,36 @@ async function fetchReadablePage(host, path) {
   }
   return { status: res.status, html: (await res.text()).slice(0, 2_000_000) };
 }
+
+// tempsmsonline.com mirrors the same number pool receive-sms.cc gates
+// behind login, with inboxes readable publicly (verified 2026-12-23 on
+// gated Finland numbers incl. Uber codes). Parser exported for tests.
+export function parseTsoMessages(html, now = Date.now()) {
+  const messages = [];
+  const blocks = String(html || "").split(/<div class="app-msg-card/).slice(1);
+  for (const block of blocks) {
+    const content = (block.match(/<div class="message-content[^"]*">([\s\S]*?)<\/div>/) || [])[1];
+    if (!content) continue;
+    const text = stripTags(content);
+    if (!text) continue;
+    const sender = stripTags((block.match(/href="\/messages\/[^"]*"[^>]*>([\s\S]*?)<\/a>/) || [])[1] || "") || "SMS";
+    const timeRaw = (block.match(/data-sms-time="([^"]+)"/) || [])[1] || "";
+    const ts = timeRaw ? Date.parse(timeRaw.replace(" ", "T") + "Z") || 0 : 0;
+    const otp = (block.match(/copy-otp-btn[^>]*data-copy-value="([^"]+)"/) || [])[1] || "";
+    messages.push({ sender, time: ts ? relativeTimeText(new Date(ts).toISOString(), now) : timeRaw,
+      ts, text, code: otp || extractSmsCode(text) });
+  }
+  return messages;
+}
+async function fetchTsoMessages(number) {
+  try {
+    const { status, html } = await fetchReadablePage("tempsmsonline.com", `/number/${number}/`);
+    if (status === 404) return null;
+    const messages = parseTsoMessages(html);
+    return messages.length ? messages : null;
+  } catch { return null; }
+}
+
 async function fetchRsaMessages(number) {
   try {
     const { status, html } = await fetchReadablePage("receive-sms.app", `/number/${number}`);
@@ -1424,6 +1532,7 @@ async function fetchAsmsMessages(number) {
 // declare it gone while another source has it.
 async function fetchReadableAny(slug, number, exclude = "") {
   const jobs = [];
+  if (exclude !== "tso") jobs.push(fetchTsoMessages(number).then((m) => m && { messages: m, source: "tso" }));
   if (exclude !== "asms") jobs.push(fetchAsmsMessages(number).then((m) => m && { messages: m, source: "asms" }));
   if (exclude !== "rsa") jobs.push(fetchRsaMessages(number).then((m) => m && { messages: m, source: "rsa" }));
   if (exclude !== "fpn" && (slug === "US" || slug === "Canada")) {
@@ -1474,6 +1583,7 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, s
       ? { valid: true, messages: fallback, source: fbSource }
       : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على الموقع" };
   } else if (isGatedMessages(messages)) {
+    await saveSessionHealth(env, "expired").catch(() => {});
     // Still gated (no saved account yet, or login failed): fall back to
     // the same public pool on asms.ai so codes stay readable.
     const hit = page === 1 ? await fetchReadableAny(slug, number) : null;
@@ -2192,6 +2302,11 @@ input,select{border-radius:16px;
       <div class="card hidden" id="smsSessionCard">
         <h2 style="margin-top:0">🔐 جلسة المصدر القديم (للأدمن)</h2>
         <p class="muted" id="smsSessionInfo"></p>
+        <p class="muted" style="line-height:1.9">إزاي تجيب الكوكي مرة واحدة:<br>
+        1️⃣ افتح receive-sms.cc من متصفح كمبيوتر وسجّل دخول بحسابنا.<br>
+        2️⃣ دوس F12 ثم Network، حدّث الصفحة، ودوس على أول طلب.<br>
+        3️⃣ من Request Headers انسخ سطر <b dir="ltr">cookie:</b> كله والصقه هنا.<br>
+        أو من Application ثم Cookies انسخ كل الكوكيز. بعد الحفظ هجرّبها فورًا وأقولك شغالة ولا منتهية.</p>
         <div class="row"><input id="smsSessionCookie" dir="ltr" style="text-align:left;flex:2" placeholder="name=value; name2=value2" autocomplete="off">
         <button class="secondary" onclick="saveSmsSession()">حفظ الجلسة</button></div>
       </div>
@@ -3099,8 +3214,8 @@ async function saveSmsSession(){
   var v=$("smsSessionCookie").value.trim();
   if(!v){toast("الصق الكوكي الأول");return}
   try{
-    await api("/api/numbers/session",{method:"POST",body:JSON.stringify({cookie:v})});
-    $("smsSessionCookie").value="";toast("اتحفظت الجلسة ✅ جرّب المصدر القديم دلوقتي");
+    var d=await api("/api/numbers/session",{method:"POST",body:JSON.stringify({cookie:v})});
+    $("smsSessionCookie").value="";toast(d.message||"اتحفظت الجلسة ✅");
     loadSmsSessionInfo();
   }catch(e){toast(e.message)}
 }
@@ -3109,9 +3224,11 @@ async function loadSmsSessionInfo(){
   $("smsSessionCard").classList.remove("hidden");
   try{
     var d=await api("/api/numbers/account");
-    $("smsSessionInfo").textContent=d.manual_session_at
-      ?"فيه جلسة يدوية محفوظة من "+new Date(d.manual_session_at).toLocaleString("ar-EG")+". لو الرسائل رجعت تتحجب، الصق كوكي جديد من متصفحك بعد تسجيل الدخول على receive-sms.cc."
-      :"لسه مفيش جلسة يدوية. سجّل دخول على receive-sms.cc من متصفحك، انسخ كوكي الجلسة، والصقه هنا مرة واحدة والموقع هيستخدمه لحد ما ينتهي.";
+    var h=d.session_health;
+    var htxt=h?(" آخر فحص: "+(h.status==="ok"?"✅ شغالة":h.status==="expired"?"⚠️ منتهية أو محجوبة، الصق كوكي جديد":"مش متأكد")+" ("+new Date(h.at).toLocaleString("ar-EG")+")"):"";
+    $("smsSessionInfo").textContent=(d.manual_session_at
+      ?"فيه جلسة يدوية محفوظة من "+new Date(d.manual_session_at).toLocaleString("ar-EG")+"."
+      :"لسه مفيش جلسة يدوية محفوظة.")+htxt;
   }catch(e){}
 }
 function renderNumSource(){
@@ -3844,13 +3961,18 @@ async function handleApi(request, env, url) {
         // pastes the session cookie here once, worker reuses it until
         // it expires. Stored only in D1 worker_secrets, never returned.
         if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
-        const cookie = String(body.cookie || "").trim().slice(0, 4000);
-        if (!/^[A-Za-z0-9_\-.]+=[^;\s]+(;\s*[A-Za-z0-9_\-.]+=[^;\s]+)*$/.test(cookie)) {
-          return json({ error: "شكل الكوكي مش صح، الصقه زي ما هو من المتصفح (name=value; name2=value2)" }, 400);
+        const cookie = normalizeCookieInput(body.cookie);
+        if (!cookie) {
+          return json({ error: "شكل الكوكي مش صح، الصقه زي ما هو من المتصفح (name=value; name2=value2) أو سطر Cookie كامل" }, 400);
         }
         await smsSecretSet(env, "sms_session", cookie);
         await smsSecretSet(env, "sms_session_manual_at", String(Date.now()));
-        return json({ saved: true });
+        const health = await testSmsSession(env, cookie);
+        await saveSessionHealth(env, health);
+        return json({ saved: true, health,
+          message: health === "ok" ? "الجلسة شغالة ✅ رسائل المصدر القديم بقت مقروءة"
+            : health === "expired" ? "الجلسة اتحفظت بس لسه محجوبة، يمكن الكوكي ناقص أو منتهي أو مربوط بجهازك، جرّب تنسخ سطر Cookie كامل"
+            : "الجلسة اتحفظت، ما قدرتش أتحقق منها دلوقتي، جرّب رقم من المصدر القديم" });
       }
       if (url.pathname === "/api/numbers/account" && request.method === "GET") {
         if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
@@ -3858,9 +3980,12 @@ async function handleApi(request, env, url) {
         let loginDebug = null;
         try { loginDebug = JSON.parse(await smsSecretGet(env, "sms_login_debug") || "null"); } catch { /* ignore */ }
         const manualAt = Number(await smsSecretGet(env, "sms_session_manual_at")) || 0;
+        let sessionHealth = null;
+        try { sessionHealth = JSON.parse(await smsSecretGet(env, "sms_session_health") || "null"); } catch { /* ignore */ }
         return json({ configured: !!account, email: account?.email || null,
           source: env.SMS_ACCOUNT_EMAIL ? "env" : (account ? "d1" : null), login_debug: loginDebug,
           manual_session_at: manualAt || null,
+          session_health: sessionHealth,
           has_session: !!(await smsSecretGet(env, "sms_session")) });
       }
 
