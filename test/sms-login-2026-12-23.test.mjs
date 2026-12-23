@@ -1,6 +1,6 @@
 // Tests for receive-sms.cc gated messages: detection, asms.ai fallback
 // parsing, relative times. Run: node test/sms-login-2026-12-23.test.mjs
-import { isGatedMessages, parseAsmsMessages, relativeTimeText, parseNumberMessages } from "../src/worker.js";
+import { isGatedMessages, parseAsmsMessages, relativeTimeText, parseNumberMessages, parseLoginForm } from "../src/worker.js";
 
 let passed = 0, failed = 0;
 function check(name, cond, extra = "") {
@@ -31,6 +31,17 @@ check("asms relative time minutes", asms[0].time === "3 minutes ago", asms[0].ti
 check("relative seconds", relativeTimeText("2026-12-23T06:04:57Z", now) === "3 seconds ago");
 check("relative days", relativeTimeText("2026-12-21T06:05:00Z", now) === "2 days ago");
 check("relative invalid", relativeTimeText("nope", now) === "");
+
+
+const loginHtml = `<form action="/search"><input name="q"></form>
+  <form method="post" action="/auth/login"><input type="hidden" name="_token" value="abc">
+  <input type="email" name="email"><input type="password" name="password">
+  <input type="checkbox" name="remember"></form>`;
+const lf = parseLoginForm(loginHtml);
+check("login form picks password form", lf.action === "/auth/login" && lf.hasPassword === true, JSON.stringify(lf));
+check("login form inputs", lf.inputs.map((x) => x.name).join(",") === "_token,email,password,remember", JSON.stringify(lf.inputs));
+const jsOnly = parseLoginForm(`<div id="app"></div><script src="/app.js"></script>`);
+check("js-only page has no password form", jsOnly.hasPassword === false && jsOnly.inputs.length === 0);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
