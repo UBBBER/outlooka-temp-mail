@@ -708,6 +708,49 @@ export function parseNumberMessages(html) {
   return messages;
 }
 
+
+export const SMS_GATED_TEXT = "For security reasons, you need to register and log in";
+export function isGatedMessages(messages) {
+  return Array.isArray(messages) && messages.length > 0 &&
+    messages.every((m) => String(m.text || "").includes(SMS_GATED_TEXT));
+}
+export function relativeTimeText(iso, now = Date.now()) {
+  const t = Date.parse(iso || "");
+  if (!Number.isFinite(t)) return "";
+  const sec = Math.max(0, Math.floor((now - t) / 1000));
+  if (sec < 60) return sec <= 1 ? "1 second ago" : `${sec} seconds ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return min === 1 ? "1 minute ago" : `${min} minutes ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return hr === 1 ? "1 hour ago" : `${hr} hours ago`;
+  const day = Math.floor(hr / 24);
+  if (day < 7) return day === 1 ? "1 day ago" : `${day} days ago`;
+  const wk = Math.floor(day / 7);
+  return wk === 1 ? "1 week ago" : `${wk} weeks ago`;
+}
+// Fallback source: asms.ai lists the same public number pools with the
+// inbox readable without an account. Used only when receive-sms.cc gates
+// message bodies and the saved-account login could not unlock them.
+export function parseAsmsMessages(html, now = Date.now()) {
+  const messages = [];
+  const blocks = String(html || "").match(/<div class="ring-gradient rounded-2xl[^"]*p-5">[\s\S]*?<\/p>(?:<button[\s\S]*?<\/button>)?\s*<\/div>/gi) || [];
+  for (const block of blocks) {
+    const timeMatch = block.match(/<time[^>]*dateTime="([^"]+)"/i);
+    const textMatch = block.match(/<p class="mt-2[^"]*">([\s\S]*?)<\/p>/i);
+    if (!textMatch) continue;
+    const head = block.slice(0, block.indexOf("<time"));
+    const sender = stripTags(head.replace(/<svg[\s\S]*?<\/svg>/gi, " ")).trim();
+    const text = stripTags(textMatch[1]);
+    if (!text) continue;
+    messages.push({
+      sender: sender || "SMS",
+      time: timeMatch ? relativeTimeText(timeMatch[1], now) : "",
+      text, code: extractSmsCode(text),
+    });
+  }
+  return messages;
+}
+
 async function smsCacheGet(env, key, maxAgeMs) {
   try {
     const row = await env.DB.prepare("SELECT payload, fetched_at FROM number_checks WHERE cache_key=?1").bind(key).first();
@@ -727,7 +770,99 @@ async function smsCacheSet(env, key, payload) {
   } catch { /* cache is best-effort */ }
 }
 
-async function fetchSmsSite(path) {
+async function smsSecretGet(env, key) {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM worker_secrets WHERE key=?1").bind(key).first();
+    return row?.value || "";
+  } catch { return ""; }
+}
+async function smsSecretSet(env, key, value) {
+  try {
+    await env.DB.prepare(
+      "INSERT INTO worker_secrets(key, value, created_at) VALUES(?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value, created_at=excluded.created_at"
+    ).bind(key, value, Date.now()).run();
+  } catch { /* best-effort */ }
+}
+// Saved receive-sms.cc account (Eslam: «اعمل ميل واحفظه وسجل الدخول بيه
+// في كل مره يطلب»). Credentials come from Cloudflare env secrets
+// SMS_ACCOUNT_EMAIL / SMS_ACCOUNT_PASSWORD, or the D1 worker_secrets row
+// 'sms_account' (JSON) set through the admin endpoint. Never in code/Git.
+async function smsAccount(env) {
+  if (env.SMS_ACCOUNT_EMAIL && env.SMS_ACCOUNT_PASSWORD) {
+    return { email: env.SMS_ACCOUNT_EMAIL, password: env.SMS_ACCOUNT_PASSWORD };
+  }
+  try {
+    const raw = await smsSecretGet(env, "sms_account");
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed?.email && parsed?.password) return parsed;
+  } catch { /* ignore */ }
+  return null;
+}
+function cookieHeaderFrom(res, jar = new Map()) {
+  const setCookies = typeof res.headers.getSetCookie === "function"
+    ? res.headers.getSetCookie()
+    : [res.headers.get("set-cookie")].filter(Boolean);
+  for (const sc of setCookies) {
+    const pair = String(sc).split(";")[0];
+    const eq = pair.indexOf("=");
+    if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+  }
+  return jar;
+}
+const jarToHeader = (jar) => [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+
+// Log in to receive-sms.cc with the saved account and cache the session
+// cookie in worker_secrets. Parses the login form generically (action,
+// hidden/CSRF inputs, email/password field names) so minor site changes
+// do not break it. Returns the cookie header or "".
+async function smsLogin(env) {
+  const account = await smsAccount(env);
+  if (!account) return "";
+  const jar = new Map();
+  const baseHeaders = { "user-agent": SMS_UA, "accept": "text/html,application/xhtml+xml", "accept-language": "en-US,en;q=0.9" };
+  try {
+    const pageRes = await fetch(SMS_BASE + "/auth/login", {
+      signal: AbortSignal.timeout(15000), headers: baseHeaders, redirect: "follow",
+    });
+    cookieHeaderFrom(pageRes, jar);
+    const pageHtml = (await pageRes.text()).slice(0, 500_000);
+    const formMatch = pageHtml.match(/<form\b[^>]*>[\s\S]*?<\/form>/i);
+    const formHtml = formMatch ? formMatch[0] : pageHtml;
+    const actionMatch = formHtml.match(/<form\b[^>]*action=["']([^"']*)["']/i);
+    let action = actionMatch?.[1] || "/auth/login";
+    if (!/^https?:\/\//i.test(action)) action = SMS_BASE + (action.startsWith("/") ? action : "/" + action);
+    if (new URL(action).hostname !== "receive-sms.cc" && !new URL(action).hostname.endsWith(".receive-sms.cc")) return "";
+    const fields = new URLSearchParams();
+    for (const input of formHtml.matchAll(/<input\b[^>]*>/gi)) {
+      const tag = input[0];
+      const name = (tag.match(/name=["']([^"']+)["']/i) || [])[1];
+      if (!name) continue;
+      const type = ((tag.match(/type=["']([^"']+)["']/i) || [])[1] || "text").toLowerCase();
+      const value = (tag.match(/value=["']([^"']*)["']/i) || [])[1] || "";
+      if (type === "hidden") fields.set(name, value);
+      else if (type === "password" || /pass/i.test(name)) fields.set(name, account.password);
+      else if (type === "email" || /mail|user|login/i.test(name)) fields.set(name, account.email);
+      else if (type === "checkbox") fields.set(name, value || "on");
+    }
+    if (![...fields.keys()].some((k) => /pass/i.test(k))) fields.set("password", account.password);
+    if (![...fields.keys()].some((k) => /mail|user|login/i.test(k))) fields.set("email", account.email);
+    const loginRes = await fetch(action, {
+      method: "POST", signal: AbortSignal.timeout(15000), redirect: "manual",
+      headers: { ...baseHeaders, "content-type": "application/x-www-form-urlencoded",
+        "referer": SMS_BASE + "/auth/login", ...(jar.size ? { cookie: jarToHeader(jar) } : {}) },
+      body: fields.toString(),
+    });
+    cookieHeaderFrom(loginRes, jar);
+    await loginRes.text().catch(() => "");
+    const cookie = jarToHeader(jar);
+    // A session cookie beyond the anonymous one means login likely worked;
+    // the caller verifies by re-fetching the gated page.
+    if (cookie) await smsSecretSet(env, "sms_session", cookie);
+    return cookie;
+  } catch { return ""; }
+}
+
+async function fetchSmsSite(path, env = null, cookieOverride = null) {
   let res;
   try {
     res = await fetch(SMS_BASE + path, {
@@ -736,6 +871,8 @@ async function fetchSmsSite(path) {
         "user-agent": SMS_UA,
         "accept": "text/html,application/xhtml+xml",
         "accept-language": "en-US,en;q=0.9",
+        ...((cookieOverride || (env ? await smsSecretGet(env, "sms_session") : ""))
+          ? { cookie: cookieOverride || await smsSecretGet(env, "sms_session") } : {}),
       },
       redirect: "follow",
     });
@@ -770,24 +907,60 @@ async function fetchSmsSite(path) {
   return { status: res.status, html };
 }
 
+async function fetchAsmsMessages(number) {
+  try {
+    const res = await fetch(`https://asms.ai/number/${number}`, {
+      signal: AbortSignal.timeout(15000),
+      headers: { "user-agent": SMS_UA, "accept": "text/html", "accept-language": "en-US,en;q=0.9" },
+      redirect: "follow",
+    });
+    if (res.status === 404) return null;
+    const html = (await res.text()).slice(0, 2_000_000);
+    const messages = parseAsmsMessages(html);
+    return messages.length ? messages : null;
+  } catch { return null; }
+}
+
 async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000) {
-  const key = `messages:${slug}:${number}:${page}`;
+  const key = `messages:v2:${slug}:${number}:${page}`;
   const cached = await smsCacheGet(env, key, maxAgeMs);
   if (cached) return cached;
   const path = page > 1
     ? `/${slug}-Phone-Number/${number}_${page}.html`
     : `/${slug}-Phone-Number/${number}`;
-  const { status, html } = await fetchSmsSite(path);
+  let { status, html } = await fetchSmsSite(path, env);
+  let messages = parseNumberMessages(html);
+  if (isGatedMessages(messages)) {
+    // Message bodies now require a logged-in account. Log in with the
+    // saved account (refreshing the session) and retry once.
+    const cookie = await smsLogin(env);
+    if (cookie) {
+      ({ status, html } = await fetchSmsSite(path, env, cookie));
+      messages = parseNumberMessages(html);
+    }
+  }
   let result;
   if (isNumberNotFound(html, status)) {
     result = { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على الموقع" };
+  } else if (isGatedMessages(messages)) {
+    // Still gated (no saved account yet, or login failed): fall back to
+    // the same public pool on asms.ai so codes stay readable.
+    const fallback = page === 1 ? await fetchAsmsMessages(number) : null;
+    if (fallback) {
+      result = { valid: true, messages: fallback, source: "asms" };
+    } else {
+      result = { valid: true, gated: true, messages: messages.map((m) => ({
+        ...m, code: "",
+        text: "محتوى الرسالة محجوب من موقع الأرقام لحد ما يتسجل دخول بالحساب المحفوظ",
+      })) };
+    }
   } else {
-    const messages = parseNumberMessages(html);
     const titleOk = new RegExp(`\\+?${number}\\s+Receive SMS`, "i").test(html);
     result = { valid: titleOk || messages.length > 0, messages };
     if (!result.valid) result.error = "مش قادر أقرأ صفحة الرقم، يمكن شكل الموقع اتغير";
   }
-  await smsCacheSet(env, key, result);
+  // Never cache a gated result: the next request should retry the login.
+  if (!result.gated) await smsCacheSet(env, key, result);
   if (page === 1) await smsCacheSet(env, `check:${slug}:${number}`, { valid: result.valid, notFound: !!result.notFound });
   return result;
 }
@@ -2961,10 +3134,29 @@ async function handleApi(request, env, url) {
   // Numbers (receive-sms.cc)
   if (url.pathname.startsWith("/api/numbers/")) {
     try {
+      if (url.pathname === "/api/numbers/account" && request.method === "POST") {
+        if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
+        const email = String(body.email || "").trim().slice(0, 200);
+        const password = String(body.password || "").slice(0, 200);
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || password.length < 6) {
+          return json({ error: "إيميل أو كلمة سر غير صحيحة" }, 400);
+        }
+        await smsSecretSet(env, "sms_account", JSON.stringify({ email, password }));
+        await smsSecretSet(env, "sms_session", "");
+        const cookie = await smsLogin(env);
+        return json({ saved: true, login_attempted: !!cookie });
+      }
+      if (url.pathname === "/api/numbers/account" && request.method === "GET") {
+        if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
+        const account = await smsAccount(env);
+        return json({ configured: !!account, email: account?.email || null,
+          source: env.SMS_ACCOUNT_EMAIL ? "env" : (account ? "d1" : null) });
+      }
+
       if (url.pathname === "/api/numbers/countries" && request.method === "GET") {
         const cached = await smsCacheGet(env, "countries", 6 * 3600_000);
         if (cached) return json({ countries: cached, cached: true });
-        const { html } = await fetchSmsSite("/Countries/");
+        const { html } = await fetchSmsSite("/Countries/", env);
         const countries = parseCountries(html);
         if (!countries.length) return json({ error: "مش قادر أقرأ قائمة البلاد، يمكن شكل الموقع اتغير" }, 502);
         await smsCacheSet(env, "countries", countries);
@@ -2979,7 +3171,7 @@ async function handleApi(request, env, url) {
         const cached = await smsCacheGet(env, key, 10 * 60_000);
         if (cached) return json({ numbers: cached, cached: true });
         const path = page > 1 ? `/${slug}-Phone-Number/Page/${page}` : `/${slug}-Phone-Number/`;
-        const { status, html } = await fetchSmsSite(path);
+        const { status, html } = await fetchSmsSite(path, env);
         if (isNumberNotFound(html, status)) return json({ error: "البلد أو الصفحة دي مش موجودة" }, 404);
         const numbers = parseCountryNumbers(html, slug);
         await smsCacheSet(env, key, numbers);
