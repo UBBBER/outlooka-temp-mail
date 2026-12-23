@@ -412,14 +412,14 @@ let bobMsgId;
     return new Response("not found", { status: 404 });
   };
   try {
-    const unauth = await call(envN, "/api/numbers/countries");
+    const unauth = await call(envN, "/api/numbers/countries?source=receive");
     check("numbers API requires auth", unauth.status === 401);
-    const c1 = await call(envN, "/api/numbers/countries", { cookie: nina.cookie });
+    const c1 = await call(envN, "/api/numbers/countries?source=receive", { cookie: nina.cookie });
     check("countries endpoint + parse", c1.status === 200 && c1.data.countries.length === 4);
     const hitsAfterCountries = siteHits;
-    const c2 = await call(envN, "/api/numbers/countries", { cookie: nina.cookie });
+    const c2 = await call(envN, "/api/numbers/countries?source=receive", { cookie: nina.cookie });
     check("countries cached (no second site hit)", c2.data.cached === true && siteHits === hitsAfterCountries);
-    const br = await call(envN, "/api/numbers/browse?slug=US&page=1", { cookie: nina.cookie });
+    const br = await call(envN, "/api/numbers/browse?slug=US&page=1&source=receive", { cookie: nina.cookie });
     check("browse endpoint", br.status === 200 && br.data.numbers.length === 3);
     const msgs = await call(envN, "/api/numbers/messages?slug=US&number=12543207595", { cookie: nina.cookie });
     check("messages endpoint with codes", msgs.status === 200 && msgs.data.messages.length === 4
@@ -487,7 +487,7 @@ let bobMsgId;
 
     smsMode = "blocked";
     envN.DB._raw.prepare("DELETE FROM number_checks WHERE cache_key='countries'").run();
-    const blockedSite = await call(envN, "/api/numbers/countries", { cookie: nina.cookie });
+    const blockedSite = await call(envN, "/api/numbers/countries?source=receive", { cookie: nina.cookie });
     check("site block -> clear Arabic error, no crash", blockedSite.status === 502
       && /حاجب/.test(blockedSite.data.error || ""), JSON.stringify(blockedSite.data));
     smsMode = "normal";
