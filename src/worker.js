@@ -811,55 +811,103 @@ function cookieHeaderFrom(res, jar = new Map()) {
 }
 const jarToHeader = (jar) => [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
 
+// Pick the form that actually contains a password input (the first form
+// on the page may be search / Google). Exported for tests.
+export function parseLoginForm(html) {
+  const forms = String(html || "").match(/<form\b[^>]*>[\s\S]*?<\/form>/gi) || [];
+  const formHtml = forms.find((f) => /type=["']password["']/i.test(f)) || forms[0] || "";
+  const actionMatch = formHtml.match(/<form\b[^>]*action=["']([^"']*)["']/i);
+  const methodMatch = formHtml.match(/<form\b[^>]*method=["']([^"']*)["']/i);
+  const inputs = [];
+  for (const input of formHtml.matchAll(/<input\b[^>]*>/gi)) {
+    const tag = input[0];
+    const name = (tag.match(/name=["']([^"']+)["']/i) || [])[1];
+    if (!name) continue;
+    inputs.push({
+      name,
+      type: ((tag.match(/type=["']([^"']+)["']/i) || [])[1] || "text").toLowerCase(),
+      value: (tag.match(/value=["']([^"']*)["']/i) || [])[1] || "",
+    });
+  }
+  return { action: actionMatch?.[1] || "", method: (methodMatch?.[1] || "post").toLowerCase(), inputs,
+    hasPassword: inputs.some((i) => i.type === "password") };
+}
+
 // Log in to receive-sms.cc with the saved account and cache the session
-// cookie in worker_secrets. Parses the login form generically (action,
-// hidden/CSRF inputs, email/password field names) so minor site changes
-// do not break it. Returns the cookie header or "".
+// cookie in worker_secrets. Tries the HTML form first, then JSON API
+// shapes, following redirects manually so cookies from every hop are
+// kept. Records status-only diagnostics in worker_secrets
+// 'sms_login_debug' (never credentials) for the admin endpoint.
 async function smsLogin(env) {
   const account = await smsAccount(env);
-  if (!account) return "";
+  const debug = { at: Date.now(), account: !!account, steps: [] };
+  if (!account) { await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug)); return ""; }
   const jar = new Map();
-  const baseHeaders = { "user-agent": SMS_UA, "accept": "text/html,application/xhtml+xml", "accept-language": "en-US,en;q=0.9" };
+  const baseHeaders = { "user-agent": SMS_UA, "accept": "text/html,application/xhtml+xml,application/json",
+    "accept-language": "en-US,en;q=0.9", "origin": SMS_BASE };
+  const post = async (url, body, contentType) => {
+    let current = url, method = "POST", payload = body;
+    for (let hop = 0; hop < 5; hop++) {
+      const res = await fetch(current, {
+        method, signal: AbortSignal.timeout(15000), redirect: "manual",
+        headers: { ...baseHeaders, "referer": SMS_BASE + "/auth/login",
+          ...(payload ? { "content-type": contentType } : {}),
+          ...(jar.size ? { cookie: jarToHeader(jar) } : {}) },
+        body: payload || undefined,
+      });
+      cookieHeaderFrom(res, jar);
+      const loc = res.headers.get("location");
+      debug.steps.push(`${method} ${new URL(current).pathname} -> ${res.status}${loc ? " loc=" + loc.slice(0, 80) : ""} cookies=${jar.size}`);
+      await res.text().catch(() => "");
+      if (!loc || res.status < 300 || res.status >= 400) return res.status;
+      current = new URL(loc, SMS_BASE).toString();
+      if (new URL(current).hostname !== "receive-sms.cc" && !new URL(current).hostname.endsWith(".receive-sms.cc")) return res.status;
+      method = "GET"; payload = null;
+    }
+    return 0;
+  };
   try {
     const pageRes = await fetch(SMS_BASE + "/auth/login", {
       signal: AbortSignal.timeout(15000), headers: baseHeaders, redirect: "follow",
     });
     cookieHeaderFrom(pageRes, jar);
     const pageHtml = (await pageRes.text()).slice(0, 500_000);
-    const formMatch = pageHtml.match(/<form\b[^>]*>[\s\S]*?<\/form>/i);
-    const formHtml = formMatch ? formMatch[0] : pageHtml;
-    const actionMatch = formHtml.match(/<form\b[^>]*action=["']([^"']*)["']/i);
-    let action = actionMatch?.[1] || "/auth/login";
-    if (!/^https?:\/\//i.test(action)) action = SMS_BASE + (action.startsWith("/") ? action : "/" + action);
-    if (new URL(action).hostname !== "receive-sms.cc" && !new URL(action).hostname.endsWith(".receive-sms.cc")) return "";
-    const fields = new URLSearchParams();
-    for (const input of formHtml.matchAll(/<input\b[^>]*>/gi)) {
-      const tag = input[0];
-      const name = (tag.match(/name=["']([^"']+)["']/i) || [])[1];
-      if (!name) continue;
-      const type = ((tag.match(/type=["']([^"']+)["']/i) || [])[1] || "text").toLowerCase();
-      const value = (tag.match(/value=["']([^"']*)["']/i) || [])[1] || "";
-      if (type === "hidden") fields.set(name, value);
-      else if (type === "password" || /pass/i.test(name)) fields.set(name, account.password);
-      else if (type === "email" || /mail|user|login/i.test(name)) fields.set(name, account.email);
-      else if (type === "checkbox") fields.set(name, value || "on");
+    const form = parseLoginForm(pageHtml);
+    debug.steps.push(`GET /auth/login -> ${pageRes.status} form=${form.hasPassword ? "password" : "none"} action=${form.action || "(self)"} inputs=${form.inputs.map((i) => i.name).join(",")}`);
+    const anonCookies = new Set(jar.keys());
+    if (form.hasPassword) {
+      let action = form.action || "/auth/login";
+      if (!/^https?:\/\//i.test(action)) action = SMS_BASE + (action.startsWith("/") ? action : "/" + action);
+      if (new URL(action).hostname === "receive-sms.cc" || new URL(action).hostname.endsWith(".receive-sms.cc")) {
+        const fields = new URLSearchParams();
+        for (const input of form.inputs) {
+          if (input.type === "hidden") fields.set(input.name, input.value);
+          else if (input.type === "password" || /pass/i.test(input.name)) fields.set(input.name, account.password);
+          else if (input.type === "email" || /mail|user|login/i.test(input.name)) fields.set(input.name, account.email);
+          else if (input.type === "checkbox") fields.set(input.name, input.value || "on");
+        }
+        if (![...fields.keys()].some((k) => /pass/i.test(k))) fields.set("password", account.password);
+        if (![...fields.keys()].some((k) => /mail|user|login/i.test(k))) fields.set("email", account.email);
+        await post(action, fields.toString(), "application/x-www-form-urlencoded");
+      }
     }
-    if (![...fields.keys()].some((k) => /pass/i.test(k))) fields.set("password", account.password);
-    if (![...fields.keys()].some((k) => /mail|user|login/i.test(k))) fields.set("email", account.email);
-    const loginRes = await fetch(action, {
-      method: "POST", signal: AbortSignal.timeout(15000), redirect: "manual",
-      headers: { ...baseHeaders, "content-type": "application/x-www-form-urlencoded",
-        "referer": SMS_BASE + "/auth/login", ...(jar.size ? { cookie: jarToHeader(jar) } : {}) },
-      body: fields.toString(),
-    });
-    cookieHeaderFrom(loginRes, jar);
-    await loginRes.text().catch(() => "");
+    // JSON API shapes, only if the form produced no new cookie.
+    if (![...jar.keys()].some((k) => !anonCookies.has(k))) {
+      for (const path of ["/api/auth/login", "/auth/login", "/api/login"]) {
+        await post(SMS_BASE + path, JSON.stringify({ email: account.email, password: account.password }), "application/json");
+        if ([...jar.keys()].some((k) => !anonCookies.has(k))) break;
+      }
+    }
     const cookie = jarToHeader(jar);
-    // A session cookie beyond the anonymous one means login likely worked;
-    // the caller verifies by re-fetching the gated page.
+    debug.new_cookies = [...jar.keys()].filter((k) => !anonCookies.has(k));
     if (cookie) await smsSecretSet(env, "sms_session", cookie);
+    await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug));
     return cookie;
-  } catch { return ""; }
+  } catch (e) {
+    debug.error = String(e?.message || e).slice(0, 200);
+    await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug)).catch(() => {});
+    return "";
+  }
 }
 
 async function fetchSmsSite(path, env = null, cookieOverride = null) {
@@ -3149,8 +3197,10 @@ async function handleApi(request, env, url) {
       if (url.pathname === "/api/numbers/account" && request.method === "GET") {
         if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
         const account = await smsAccount(env);
+        let loginDebug = null;
+        try { loginDebug = JSON.parse(await smsSecretGet(env, "sms_login_debug") || "null"); } catch { /* ignore */ }
         return json({ configured: !!account, email: account?.email || null,
-          source: env.SMS_ACCOUNT_EMAIL ? "env" : (account ? "d1" : null) });
+          source: env.SMS_ACCOUNT_EMAIL ? "env" : (account ? "d1" : null), login_debug: loginDebug });
       }
 
       if (url.pathname === "/api/numbers/countries" && request.method === "GET") {
