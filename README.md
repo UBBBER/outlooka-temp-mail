@@ -95,3 +95,13 @@ privacy scoping, admin grouping, and wrong-password rejection. Not deployed.
 - Daily Cron Trigger (03:17 UTC) runs cleanup: stale number cache (>7d)
   and latest-10-messages-per-recipient enforcement. Never deletes
   addresses, users, or saved numbers.
+
+## Old source gating (2026-12-25)
+- Partial gating (some messages readable, older ones gated) is now
+  detected; readable old-source messages are merged with the public
+  fallback pool instead of being replaced, on any page, and the API
+  reports `gated_count` for what stayed gated.
+- Auto-login with the saved account is rate-limited to one attempt per
+  10 minutes after a failure, and a new cookie is only stored after it
+  is verified to actually ungate messages. Manual session paste in the
+  admin card remains the reliable unlock when auto-login is blocked.
