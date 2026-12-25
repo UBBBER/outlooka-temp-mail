@@ -105,3 +105,16 @@ privacy scoping, admin grouping, and wrong-password rejection. Not deployed.
   10 minutes after a failure, and a new cookie is only stored after it
   is verified to actually ungate messages. Manual session paste in the
   admin card remains the reliable unlock when auto-login is blocked.
+
+## Numbers lifecycle: auto hide / return (2026-12-25)
+- Sources and numbers carry persisted health (`source_health`,
+  `number_visibility`). Grace: 3 consecutive failures hide a source or
+  number from browse/countries; 2 consecutive successes bring it back
+  automatically. One network blip never hides anything.
+- A Cron Trigger every 15 minutes probes all sources and re-probes up
+  to 20 hidden numbers (oldest first), so revived numbers return by
+  themselves. Checker verdicts (gone/gated vs readable) and browse
+  sightings also update visibility.
+- Merged browse dedupes by number, keeps every contributing source in
+  `sources`, and ranks by `quality_score` (message freshness, empty
+  inbox penalty, corroboration by 2+ sources), not raw count.

@@ -13,4 +13,4 @@ database_name = "outlooka-temp-mail"
 FORWARD_TO = "heartdemon77@gmail.com"
 
 [triggers]
-crons = ["17 3 * * *"]
+crons = ["*/15 * * * *", "17 3 * * *"]

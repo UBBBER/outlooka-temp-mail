@@ -97,3 +97,18 @@ CREATE TABLE IF NOT EXISTS worker_secrets (
   value TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS source_health (
+  source TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'unknown',
+  consec_fail INTEGER NOT NULL DEFAULT 0, consec_ok INTEGER NOT NULL DEFAULT 0,
+  last_ok_at INTEGER NOT NULL DEFAULT 0, last_fail_at INTEGER NOT NULL DEFAULT 0,
+  last_checked_at INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS number_visibility (
+  number TEXT PRIMARY KEY, country_slug TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'visible',
+  consec_fail INTEGER NOT NULL DEFAULT 0, consec_ok INTEGER NOT NULL DEFAULT 0,
+  last_seen_at INTEGER NOT NULL DEFAULT 0, last_ok_at INTEGER NOT NULL DEFAULT 0,
+  last_fail_at INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0,
+  last_activity_text TEXT NOT NULL DEFAULT ''
+);
