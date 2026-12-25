@@ -730,6 +730,31 @@ export function isGatedMessages(messages) {
   return Array.isArray(messages) && messages.length > 0 &&
     messages.every((m) => String(m.text || "").includes(SMS_GATED_TEXT));
 }
+// Partial gating: newer messages readable, older ones gated (seen on the
+// Finland number ending 76). Counting only all-gated pages missed those,
+// so gated English text leaked through with no fallback attempt.
+export function gatedCount(messages) {
+  return (Array.isArray(messages) ? messages : [])
+    .filter((m) => String(m.text || "").includes(SMS_GATED_TEXT)).length;
+}
+export function hasGatedMessages(messages) { return gatedCount(messages) > 0; }
+// Merge readable primary messages with fallback-source messages, deduped
+// by sender+text, gated bodies dropped. Fallback fills coverage gaps
+// instead of replacing messages the old source already showed readable.
+export function mergeReadableMessages(primary, fallback) {
+  const seen = new Set();
+  const out = [];
+  for (const m of [...(primary || []), ...(fallback || [])]) {
+    if (!m || String(m.text || "").includes(SMS_GATED_TEXT)) continue;
+    const key = (String(m.sender || "") + "|" + String(m.text || ""))
+      .toLowerCase().replace(/\s+/g, " ").trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(m);
+  }
+  if (out.some((m) => m.ts)) out.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  return out;
+}
 export function relativeTimeText(iso, now = Date.now()) {
   const t = Date.parse(iso || "");
   if (!Number.isFinite(t)) return "";
@@ -1271,13 +1296,16 @@ export function normalizeCookieInput(raw) {
 // Returns "ok" (messages readable), "expired" (still gated), or
 // "unknown" (network/blocked — cannot judge).
 async function testSmsSession(env, cookie) {
-  try {
-    const { status, html } = await fetchSmsSite("/Finland-Phone-Number/3584573988999", env, cookie);
-    if (status === 404) return "unknown";
-    const messages = parseNumberMessages(html);
-    if (!messages.length) return "unknown";
-    return isGatedMessages(messages) ? "expired" : "ok";
-  } catch { return "unknown"; }
+  for (const number of ["3584573988999", "3584573998776"]) {
+    try {
+      const { status, html } = await fetchSmsSite(`/Finland-Phone-Number/${number}`, env, cookie);
+      if (status === 404) continue;
+      const messages = parseNumberMessages(html);
+      if (!messages.length) continue;
+      return hasGatedMessages(messages) ? "expired" : "ok";
+    } catch { /* try next probe number */ }
+  }
+  return "unknown";
 }
 async function saveSessionHealth(env, status) {
   await smsSecretSet(env, "sms_session_health", JSON.stringify({ status, at: Date.now() }));
@@ -1288,10 +1316,20 @@ async function saveSessionHealth(env, status) {
 // shapes, following redirects manually so cookies from every hop are
 // kept. Records status-only diagnostics in worker_secrets
 // 'sms_login_debug' (never credentials) for the admin endpoint.
-async function smsLogin(env) {
+async function smsLogin(env, force = false) {
   const account = await smsAccount(env);
   const debug = { at: Date.now(), account: !!account, steps: [] };
   if (!account) { await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug)); return ""; }
+  // Cooldown: a failed login retried on every gated request hammers the
+  // site and can get the worker blocked. One attempt per 10 minutes
+  // unless forced (admin saving fresh credentials).
+  if (!force) {
+    try {
+      const prev = JSON.parse(await smsSecretGet(env, "sms_login_debug") || "null");
+      if (prev?.at && Date.now() - prev.at < 10 * 60_000 &&
+          !(prev.new_cookies || []).length) return "";
+    } catch { /* ignore */ }
+  }
   const jar = new Map();
   // Full browser-like headers (Gemini/ChatGPT diagnosis: datacenter-IP
   // bot checks + fingerprinting are the likeliest login blockers; match
@@ -1392,11 +1430,19 @@ async function smsLogin(env) {
     // Only overwrite the stored session on a genuinely new cookie, so a
     // failed auto-login never destroys a manually saved browser session.
     if (cookie && debug.new_cookies.length) {
-      await smsSecretSet(env, "sms_session", cookie);
-      await saveSessionHealth(env, "ok");
+      // A new cookie is not proof of login: verify it actually ungates
+      // messages before claiming the session works.
+      const health = await testSmsSession(env, cookie);
+      debug.session_health = health;
+      if (health !== "expired") {
+        await smsSecretSet(env, "sms_session", cookie);
+        await saveSessionHealth(env, health);
+      }
+      await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug));
+      return health === "expired" ? "" : cookie;
     }
     await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug));
-    return cookie;
+    return "";
   } catch (e) {
     debug.error = String(e?.message || e).slice(0, 200);
     await smsSecretSet(env, "sms_login_debug", JSON.stringify(debug)).catch(() => {});
@@ -1662,7 +1708,7 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, s
     : `/${slug}-Phone-Number/${number}`;
   let { status, html } = await fetchSmsSite(path, env);
   let messages = parseNumberMessages(html);
-  if (isGatedMessages(messages)) {
+  if (hasGatedMessages(messages)) {
     // Message bodies now require a logged-in account. Log in with the
     // saved account (refreshing the session) and retry once.
     const cookie = await smsLogin(env);
@@ -1681,20 +1727,26 @@ async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, s
     result = fallback
       ? { valid: true, messages: fallback, source: fbSource }
       : { valid: false, notFound: true, messages: [], error: "الرقم ده مش موجود على الموقع" };
-  } else if (isGatedMessages(messages)) {
+  } else if (hasGatedMessages(messages)) {
     await saveSessionHealth(env, "expired").catch(() => {});
-    // Still gated (no saved account yet, or login failed): fall back to
-    // the same public pool on asms.ai so codes stay readable.
-    const hit = page === 1 ? await fetchReadableAny(slug, number) : null;
-    const fallback = hit?.messages || null;
-    const fbSource = hit?.source || "asms";
-    if (fallback) {
-      result = { valid: true, messages: fallback, source: fbSource };
+    // Still gated, fully or partially: merge readable messages from the
+    // public fallback pool (any page — tempsmsonline has no pagination,
+    // so its full list also covers older pages) with whatever the old
+    // source already showed readable, and say plainly how many stayed
+    // gated instead of pretending full coverage.
+    const hit = await fetchReadableAny(slug, number);
+    const merged = mergeReadableMessages(messages, hit?.messages || []);
+    const stillGated = gatedCount(messages);
+    if (merged.length) {
+      result = { valid: true, messages: merged, source: hit?.source || "receive",
+        gated_count: stillGated,
+        ...(hit && merged.length <= (hit.messages || []).length ? {} : { merged: true }) };
     } else {
-      result = { valid: true, gated: true, messages: messages.map((m) => ({
-        ...m, code: "",
-        text: "محتوى الرسالة محجوب من موقع الأرقام لحد ما يتسجل دخول بالحساب المحفوظ",
-      })) };
+      result = { valid: true, gated: true, gated_count: stillGated,
+        messages: messages.map((m) => ({
+          ...m, code: "",
+          text: "محتوى الرسالة محجوب من موقع الأرقام لحد ما يتسجل دخول بالحساب المحفوظ",
+        })) };
     }
   } else {
     const titleOk = new RegExp(`\\+?${number}\\s+Receive SMS`, "i").test(html);
@@ -4059,7 +4111,7 @@ async function handleApi(request, env, url) {
         }
         await smsSecretSet(env, "sms_account", JSON.stringify({ email, password }));
         await smsSecretSet(env, "sms_session", "");
-        const cookie = await smsLogin(env);
+        const cookie = await smsLogin(env, true);
         return json({ saved: true, login_attempted: !!cookie });
       }
       if (url.pathname === "/api/numbers/session" && request.method === "POST") {
