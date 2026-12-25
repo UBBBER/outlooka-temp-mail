@@ -103,7 +103,7 @@ async function sessionUser(request, env) {
   const parts = decoded.split(".");
   if (parts.length !== 4) return null; // pre-v3 tokens are rejected (one re-login)
   const [uid, exp, ver, sig] = parts;
-  if (!/^\d+$/.test(uid) || !/^\d+$/.test(ver) || Number(exp) < Date.now()) return null;
+  if (!/^\d+$/.test(uid) || !/^\d+$/.test(exp) || !/^\d+$/.test(ver) || Number(exp) < Date.now()) return null;
   if (!safeEqual(sig, await hmac(env.SESSION_SECRET, `${uid}.${exp}.${ver}`))) return null;
   const user = await env.DB.prepare(
     "SELECT id, username, role, quota, disabled, session_version FROM users WHERE id=?1"
@@ -257,7 +257,14 @@ function rateLimited(key, limit, windowMs) {
   if (bucket.length >= limit) { rateBuckets.set(key, bucket); return true; }
   bucket.push(now);
   rateBuckets.set(key, bucket);
-  if (rateBuckets.size > 5000) rateBuckets.clear();
+  if (rateBuckets.size > 5000) {
+    // Prune expired buckets only; clearing everything would reset all
+    // active limits at once (an attacker could force that).
+    for (const [k, v] of rateBuckets) {
+      if (!v.length || now - v[v.length - 1] >= windowMs) rateBuckets.delete(k);
+    }
+    while (rateBuckets.size > 5000) rateBuckets.delete(rateBuckets.keys().next().value);
+  }
   return false;
 }
 
@@ -279,11 +286,13 @@ function randomLocal() {
   return `${name}${num}`;
 }
 
-function normalizeAddress(value) {
+export function normalizeAddress(value) {
   if (!value) return "";
   let v = String(value).trim().toLowerCase();
   if (!v.includes("@")) v = `${v}@${DOMAIN}`;
-  const [local, domain] = v.split("@");
+  const parts = v.split("@");
+  if (parts.length !== 2) return "";
+  const [local, domain] = parts;
   if (domain !== DOMAIN || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(local)) return "";
   return `${local}@${domain}`;
 }
@@ -1440,6 +1449,29 @@ async function fetchSmsSite(path, env = null, cookieOverride = null) {
   return { status: res.status, html };
 }
 
+// Read a response body with a hard byte cap while streaming, instead of
+// buffering an unbounded page and slicing after the fact.
+export async function readTextCapped(res, cap = 2_000_000) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return (await res.text()).slice(0, cap);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0, out = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > cap) {
+      out += decoder.decode(value.subarray(0, value.length - (total - cap)), { stream: true });
+      await reader.cancel().catch(() => {});
+      break;
+    }
+    out += decoder.decode(value, { stream: true });
+  }
+  return out + decoder.decode();
+}
+
 async function fetchAsmsPage(path) {
   const res = await fetch("https://asms.ai" + path, {
     signal: AbortSignal.timeout(15000),
@@ -1450,7 +1482,7 @@ async function fetchAsmsPage(path) {
   if (finalHost !== "asms.ai" && !finalHost.endsWith(".asms.ai")) {
     throw Object.assign(new Error("موقع الأرقام البديل حوّل الطلب لمكان غير متوقع"), { status: 502 });
   }
-  return { status: res.status, html: (await res.text()).slice(0, 2_000_000), finalUrl: res.url };
+  return { status: res.status, html: await readTextCapped(res), finalUrl: res.url };
 }
 async function fetchReadablePage(host, path) {
   const res = await fetch(`https://${host}` + path, {
@@ -1462,7 +1494,7 @@ async function fetchReadablePage(host, path) {
   if (finalHost !== host && !finalHost.endsWith("." + host)) {
     throw Object.assign(new Error("مصدر الأرقام حوّل الطلب لمكان غير متوقع"), { status: 502 });
   }
-  return { status: res.status, html: (await res.text()).slice(0, 2_000_000) };
+  return { status: res.status, html: await readTextCapped(res) };
 }
 
 // tempsmsonline.com mirrors the same number pool receive-sms.cc gates
@@ -1530,6 +1562,21 @@ async function fetchAsmsMessages(number) {
 // Try every readable source in parallel, first with messages wins.
 // A single source missing a number (e.g. asms US redirect) must never
 // declare it gone while another source has it.
+// Resolve with the first non-null job result; null only when every job
+// misses/fails. Waiting for all sources made the checker as slow as the
+// slowest source even when a fast source already had the messages.
+export function firstHit(jobs) {
+  return new Promise((resolve) => {
+    let pending = jobs.length;
+    if (!pending) return resolve(null);
+    for (const job of jobs) {
+      Promise.resolve(job).then(
+        (v) => { if (v) resolve(v); else if (--pending === 0) resolve(null); },
+        () => { if (--pending === 0) resolve(null); }
+      );
+    }
+  });
+}
 async function fetchReadableAny(slug, number, exclude = "") {
   const jobs = [];
   if (exclude !== "tso") jobs.push(fetchTsoMessages(number).then((m) => m && { messages: m, source: "tso" }));
@@ -1538,9 +1585,61 @@ async function fetchReadableAny(slug, number, exclude = "") {
   if (exclude !== "fpn" && (slug === "US" || slug === "Canada")) {
     jobs.push(fetchFpnMessages(slug, number).then((m) => m && { messages: m, source: "fpn" }));
   }
-  const settled = await Promise.allSettled(jobs);
-  for (const r of settled) if (r.status === "fulfilled" && r.value) return r.value;
-  return null;
+  return firstHit(jobs);
+}
+// Health of every external numbers source, probed in parallel with a
+// short timeout and cached in D1 for 5 minutes so the admin check is
+// cheap and a dead source is visible instead of silently slowing calls.
+const SOURCE_PROBES = [
+  ["receive-sms.cc", "https://receive-sms.cc/"],
+  ["tempsmsonline.com", "https://tempsmsonline.com/"],
+  ["asms.ai", "https://asms.ai/"],
+  ["receive-sms.app", "https://receive-sms.app/"],
+  ["freephonenum.com", "https://freephonenum.com/"],
+];
+export async function probeSources(fetchImpl = fetch) {
+  return Promise.all(SOURCE_PROBES.map(async ([name, url]) => {
+    const started = Date.now();
+    try {
+      const res = await fetchImpl(url, {
+        signal: AbortSignal.timeout(8000), redirect: "follow",
+        headers: { "user-agent": SMS_UA, "accept": "text/html" },
+      });
+      const ok = res.status >= 200 && res.status < 400;
+      return { source: name, ok, status: res.status, ms: Date.now() - started };
+    } catch (e) {
+      return { source: name, ok: false, status: 0, ms: Date.now() - started,
+        error: String(e?.name || e).slice(0, 60) };
+    }
+  }));
+}
+async function numbersHealth(env, force = false) {
+  const key = "health:sources";
+  if (!force) {
+    const cached = await smsCacheGet(env, key, 5 * 60_000);
+    if (cached) return cached;
+  }
+  const sources = await probeSources();
+  const result = { ok: sources.some((x) => x.ok), checked_at: Date.now(), sources };
+  await smsCacheSet(env, key, result);
+  return result;
+}
+// Daily maintenance: drop stale cache rows and enforce latest-10 per
+// recipient even if a store path ever missed pruning. Never deletes
+// addresses, users, or saved numbers.
+export async function runCleanup(env) {
+  await ensureDb(env);
+  const cache = await env.DB.prepare("DELETE FROM number_checks WHERE fetched_at < ?1")
+    .bind(Date.now() - 7 * 86400_000).run();
+  const msgs = await env.DB.prepare(
+    `DELETE FROM messages WHERE id IN (
+       SELECT id FROM (
+         SELECT id, ROW_NUMBER() OVER (PARTITION BY recipient ORDER BY received_at DESC, id DESC) AS rn
+         FROM messages
+       ) WHERE rn > ${MAX_PER_ADDRESS}
+     )`
+  ).run();
+  return { cache_deleted: cache?.meta?.changes ?? null, messages_deleted: msgs?.meta?.changes ?? null };
 }
 async function fetchNumberPage(env, slug, number, page = 1, maxAgeMs = 30_000, source = "") {
   const key = `messages:v3:${source || "auto"}:${slug}:${number}:${page}`;
@@ -3700,6 +3799,14 @@ async function createAddressFor(env, user, address) {
 async function handleApi(request, env, url) {
   await ensureDb(env);
 
+  if (url.pathname === "/api/health" && request.method === "GET") {
+    try {
+      await env.DB.prepare("SELECT 1 AS ok").first();
+      return json({ ok: true, time: Date.now() });
+    } catch {
+      return json({ ok: false, time: Date.now() }, 503);
+    }
+  }
   if (url.pathname === "/api/login" && request.method === "POST") return handleLogin(request, env);
 
   const user = await sessionUser(request, env);
@@ -3973,6 +4080,10 @@ async function handleApi(request, env, url) {
           message: health === "ok" ? "الجلسة شغالة ✅ رسائل المصدر القديم بقت مقروءة"
             : health === "expired" ? "الجلسة اتحفظت بس لسه محجوبة، يمكن الكوكي ناقص أو منتهي أو مربوط بجهازك، جرّب تنسخ سطر Cookie كامل"
             : "الجلسة اتحفظت، ما قدرتش أتحقق منها دلوقتي، جرّب رقم من المصدر القديم" });
+      }
+      if (url.pathname === "/api/numbers/health" && request.method === "GET") {
+        if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
+        return json(await numbersHealth(env, url.searchParams.get("force") === "1"));
       }
       if (url.pathname === "/api/numbers/account" && request.method === "GET") {
         if (!isAdmin) return json({ error: "للأدمن بس" }, 403);
@@ -4623,6 +4734,13 @@ export default {
         if (origin && origin !== url.origin) {
           return json({ error: "طلب غير مسموح" }, 403);
         }
+        if (request.headers.get("sec-fetch-site") === "cross-site") {
+          return json({ error: "طلب غير مسموح" }, 403);
+        }
+        const declared = Number(request.headers.get("content-length") || 0);
+        if (declared > 65_536) {
+          return json({ error: "الطلب كبير زيادة" }, 413);
+        }
       }
       let res;
       try {
@@ -4658,6 +4776,10 @@ export default {
         ...SECURITY_HEADERS,
       },
     });
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runCleanup(env).catch(() => {}));
   },
 
   async email(message, env, ctx) {
