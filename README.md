@@ -87,3 +87,11 @@ Private Arabic temp-mail inbox for `outlooka.shop`, built as one Cloudflare Work
 `node test/v2.test.mjs` — local harness with an in-memory SQLite-backed D1
 fake; exercises admin bootstrap, user creation/login, address generation,
 privacy scoping, admin grouping, and wrong-password rejection. Not deployed.
+
+## Health & maintenance (2026-12-25)
+- `GET /api/health` — public liveness + D1 check (no secrets/data).
+- `GET /api/numbers/health` — admin only; probes the 5 external numbers
+  sources in parallel (8s timeout), cached 5 min in D1; `?force=1` re-probes.
+- Daily Cron Trigger (03:17 UTC) runs cleanup: stale number cache (>7d)
+  and latest-10-messages-per-recipient enforcement. Never deletes
+  addresses, users, or saved numbers.
