@@ -181,6 +181,20 @@ function ensureDb(env) {
            payload TEXT NOT NULL,
            fetched_at INTEGER NOT NULL
          )`,
+                `CREATE TABLE IF NOT EXISTS source_health (
+           source TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'unknown',
+           consec_fail INTEGER NOT NULL DEFAULT 0, consec_ok INTEGER NOT NULL DEFAULT 0,
+           last_ok_at INTEGER NOT NULL DEFAULT 0, last_fail_at INTEGER NOT NULL DEFAULT 0,
+           last_checked_at INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT ''
+         )`,
+        `CREATE TABLE IF NOT EXISTS number_visibility (
+           number TEXT PRIMARY KEY, country_slug TEXT NOT NULL DEFAULT '',
+           source TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'visible',
+           consec_fail INTEGER NOT NULL DEFAULT 0, consec_ok INTEGER NOT NULL DEFAULT 0,
+           last_seen_at INTEGER NOT NULL DEFAULT 0, last_ok_at INTEGER NOT NULL DEFAULT 0,
+           last_fail_at INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0,
+           last_activity_text TEXT NOT NULL DEFAULT ''
+         )`,
         `CREATE TABLE IF NOT EXISTS push_subscriptions (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            user_id INTEGER NOT NULL,
@@ -992,13 +1006,51 @@ export function mergeCountries(lists) {
   }
   return [...bySlug.values()].sort((a, b) => b.count - a.count);
 }
+export function numberQualityScore(n) {
+  const age = ageHoursFromText(n?.last_message_at_text);
+  let score = age == null ? 20 : age <= 1 ? 100 : age <= 24 ? 85 : age <= 48 ? 70
+    : age <= 24 * 14 ? 45 : 15;
+  if (n?.message_count === 0) score -= 40;
+  if ((n?.sources || []).length > 1) score += 10; // corroborated by 2+ sources
+  return Math.max(0, Math.min(110, score));
+}
 export function dedupeNumbers(lists) {
-  const seen = new Set(); const out = [];
+  const byNumber = new Map();
   for (const list of lists) for (const n of list || []) {
-    if (seen.has(n.number)) continue;
-    seen.add(n.number); out.push(n);
+    const cur = byNumber.get(n.number);
+    if (!cur) { byNumber.set(n.number, { ...n, sources: n.source ? [n.source] : [] }); continue; }
+    if (n.source && !cur.sources.includes(n.source)) cur.sources.push(n.source);
+    const curAge = ageHoursFromText(cur.last_message_at_text) ?? 1e9;
+    const newAge = ageHoursFromText(n.last_message_at_text) ?? 1e9;
+    if (newAge < curAge) { cur.last_message_at_text = n.last_message_at_text; cur.source = n.source || cur.source; }
+    if (cur.message_count == null && n.message_count != null) cur.message_count = n.message_count;
   }
-  return out;
+  const out = [...byNumber.values()];
+  for (const n of out) n.quality_score = numberQualityScore(n);
+  return out.sort((a, b) => b.quality_score - a.quality_score);
+}
+// Auto hide/return lifecycle (Eslam: stopped numbers/sites disappear and
+// come back by themselves). Grace: 3 consecutive failures hide, so one
+// network blip never hides anything; 2 consecutive successes bring a
+// hidden item back, so a flapping source does not bounce in and out.
+export const HEALTH_FAIL_THRESHOLD = 3;
+export const HEALTH_RETURN_THRESHOLD = 2;
+export function nextHealthState(prev, ok) {
+  const state = prev?.state || "unknown";
+  const consec_fail = ok ? 0 : Number(prev?.consec_fail || 0) + 1;
+  const consec_ok = ok ? Number(prev?.consec_ok || 0) + 1 : 0;
+  let next = state;
+  if (ok) next = state === "down" || state === "hidden"
+    ? (consec_ok >= HEALTH_RETURN_THRESHOLD ? "up" : state) : "up";
+  else next = consec_fail >= HEALTH_FAIL_THRESHOLD ? "down" : (state === "down" ? "down" : "degraded");
+  return { state: next, consec_fail, consec_ok,
+    visible: next !== "down" };
+}
+export function filterVisibleNumbers(numbers, visibilityByNumber) {
+  return (numbers || []).filter((n) => {
+    const v = visibilityByNumber?.[n.number] ?? visibilityByNumber?.get?.(n.number);
+    return !v || (v.state !== "down" && v.state !== "hidden");
+  });
 }
 // ---------- Number search (Eslam: «عدل اني اقدر ابحث عن الرقم») ----------
 // Accepts +358..., 00358..., spaces/dashes/parens, Arabic-Indic digits.
@@ -1659,6 +1711,76 @@ export async function probeSources(fetchImpl = fetch) {
     }
   }));
 }
+const SOURCE_TAG_BY_HOST = { "receive-sms.cc": "receive", "tempsmsonline.com": "tso",
+  "asms.ai": "asms", "receive-sms.app": "rsa", "freephonenum.com": "fpn" };
+async function recordSourceHealth(env, tag, ok, detail = "") {
+  await ensureDb(env);
+  const prev = await env.DB.prepare("SELECT * FROM source_health WHERE source=?1").bind(tag).first().catch(() => null);
+  const next = nextHealthState(prev, ok);
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO source_health(source,state,consec_fail,consec_ok,last_ok_at,last_fail_at,last_checked_at,detail)
+     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+     ON CONFLICT(source) DO UPDATE SET state=excluded.state,consec_fail=excluded.consec_fail,
+       consec_ok=excluded.consec_ok,last_checked_at=excluded.last_checked_at,detail=excluded.detail,
+       last_ok_at=CASE WHEN ?5>0 THEN ?5 ELSE source_health.last_ok_at END,
+       last_fail_at=CASE WHEN ?6>0 THEN ?6 ELSE source_health.last_fail_at END`
+  ).bind(tag, next.state, next.consec_fail, next.consec_ok, ok ? now : 0, ok ? 0 : now, now, String(detail).slice(0, 120)).run().catch(() => {});
+  return next;
+}
+async function downSources(env) {
+  await ensureDb(env);
+  const rows = await env.DB.prepare("SELECT source FROM source_health WHERE state='down'").all().catch(() => ({ results: [] }));
+  return new Set((rows.results || []).map((r) => r.source));
+}
+async function recordNumberVisibility(env, number, slug, source, ok, activity = "") {
+  if (!number) return null;
+  await ensureDb(env);
+  const prev = await env.DB.prepare("SELECT * FROM number_visibility WHERE number=?1").bind(number).first().catch(() => null);
+  const next = nextHealthState(prev ? { ...prev, state: prev.state === "hidden" ? "down" : prev.state } : null, ok);
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO number_visibility(number,country_slug,source,state,consec_fail,consec_ok,last_seen_at,last_ok_at,last_fail_at,last_checked_at,last_activity_text)
+     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?7,?10)
+     ON CONFLICT(number) DO UPDATE SET country_slug=CASE WHEN excluded.country_slug<>'' THEN excluded.country_slug ELSE number_visibility.country_slug END,
+       source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE number_visibility.source END,
+       state=excluded.state,consec_fail=excluded.consec_fail,consec_ok=excluded.consec_ok,
+       last_checked_at=excluded.last_checked_at,
+       last_seen_at=CASE WHEN ?8>0 THEN ?8 ELSE number_visibility.last_seen_at END,
+       last_ok_at=CASE WHEN ?8>0 THEN ?8 ELSE number_visibility.last_ok_at END,
+       last_fail_at=CASE WHEN ?9>0 THEN ?9 ELSE number_visibility.last_fail_at END,
+       last_activity_text=CASE WHEN excluded.last_activity_text<>'' THEN excluded.last_activity_text ELSE number_visibility.last_activity_text END`
+  ).bind(number, slug || "", source || "", next.state === "down" ? "hidden" : next.state,
+    next.consec_fail, next.consec_ok, now, ok ? now : 0, ok ? 0 : now, String(activity || "").slice(0, 80)).run().catch(() => {});
+  return next;
+}
+async function hiddenNumbers(env, numbers) {
+  if (!numbers?.length) return new Set();
+  await ensureDb(env);
+  const marks = numbers.map((_, i) => `?${i + 1}`).join(",");
+  const rows = await env.DB.prepare(
+    `SELECT number FROM number_visibility WHERE state='hidden' AND number IN (${marks})`
+  ).bind(...numbers).all().catch(() => ({ results: [] }));
+  return new Set((rows.results || []).map((r) => r.number));
+}
+// Periodic recheck: probe sources, and re-probe hidden numbers so one
+// that works again returns by itself after 2 consecutive successes.
+export async function runNumbersLifecycle(env) {
+  await ensureDb(env);
+  const sources = await probeSources();
+  for (const x of sources) await recordSourceHealth(env, SOURCE_TAG_BY_HOST[x.source] || x.source, x.ok, `http ${x.status}`);
+  const hidden = await env.DB.prepare(
+    "SELECT number,country_slug,source FROM number_visibility WHERE state='hidden' ORDER BY last_checked_at ASC LIMIT 20"
+  ).all().catch(() => ({ results: [] }));
+  let revived = 0;
+  for (const row of hidden.results || []) {
+    const hit = await fetchReadableAny(row.country_slug || "US", row.number).catch(() => null);
+    const next = await recordNumberVisibility(env, row.number, row.country_slug, hit?.source || row.source,
+      !!hit, hit?.messages?.[0]?.time || "");
+    if (next?.visible) revived++;
+  }
+  return { sources, hidden_checked: (hidden.results || []).length, revived };
+}
 async function numbersHealth(env, force = false) {
   const key = "health:sources";
   if (!force) {
@@ -1666,6 +1788,10 @@ async function numbersHealth(env, force = false) {
     if (cached) return cached;
   }
   const sources = await probeSources();
+  for (const x of sources) {
+    const next = await recordSourceHealth(env, SOURCE_TAG_BY_HOST[x.source] || x.source, x.ok, `http ${x.status}`);
+    x.state = next.state; x.visible = next.visible;
+  }
   const result = { ok: sources.some((x) => x.ok), checked_at: Date.now(), sources };
   await smsCacheSet(env, key, result);
   return result;
@@ -4154,17 +4280,22 @@ async function handleApi(request, env, url) {
 
       if (url.pathname === "/api/numbers/countries" && request.method === "GET") {
         const source = url.searchParams.get("source") === "receive" ? "receive" : "readable";
-        const cacheKey = source === "readable" ? "countries:readable:v3" : "countries";
+        const cacheKey = source === "readable" ? "countries:readable:v4" : "countries";
         const cached = await smsCacheGet(env, cacheKey, 6 * 3600_000);
         if (cached) return json({ countries: cached, cached: true, source });
         let countries;
         if (source === "readable") {
           // Merge every readable source; a source failing must not sink
           // the rest. Empty countries are hidden inside the parsers.
+          const down = await downSources(env);
+          const tracked = async (tag, job) => {
+            try { const out = await job; await recordSourceHealth(env, tag, out.length > 0); return down.has(tag) ? [] : out; }
+            catch { await recordSourceHealth(env, tag, false); return []; }
+          };
           const lists = await Promise.all([
-            fetchAsmsPage("/free-phone-numbers").then((r) => parseAsmsCountries(r.html)).catch(() => []),
-            fetchReadablePage("receive-sms.app", "/country").then((r) => parseRsaCountries(r.html)).catch(() => []),
-            Promise.resolve([
+            tracked("asms", fetchAsmsPage("/free-phone-numbers").then((r) => parseAsmsCountries(r.html))),
+            tracked("rsa", fetchReadablePage("receive-sms.app", "/country").then((r) => parseRsaCountries(r.html))),
+            down.has("fpn") ? Promise.resolve([]) : Promise.resolve([
               { slug: "US", name: "United States", count: 10, source: "fpn" },
               { slug: "Canada", name: "Canada", count: 5, source: "fpn" },
             ]),
@@ -4257,7 +4388,7 @@ async function handleApi(request, env, url) {
         const page = Math.max(1, Math.min(999, Number(url.searchParams.get("page")) || 1));
         if (!slug) return json({ error: "بلد غير صحيحة" }, 400);
         const source = url.searchParams.get("source") === "receive" ? "receive" : "readable";
-        const key = `browse:${source}:v3:${slug}:${page}`;
+        const key = `browse:${source}:v4:${slug}:${page}`;
         const cached = await smsCacheGet(env, key, 10 * 60_000);
         if (cached) return json({ numbers: cached, cached: true, source });
         let numbers;
@@ -4279,13 +4410,16 @@ async function handleApi(request, env, url) {
                 .catch(() => []));
             }
           }
-          numbers = dedupeNumbers(await Promise.all(jobs));
-          // Freshest first; dead pool entries (0 messages, or last
-          // message months ago - e.g. asms US) sink to the bottom so
-          // live numbers from other sources lead the list.
-          const ageRank = (n) => n.message_count === 0 ? 1e9
-            : (ageHoursFromText(n.last_message_at_text) ?? 5000);
-          numbers.sort((a, b) => ageRank(a) - ageRank(b));
+          const down = await downSources(env);
+          numbers = dedupeNumbers(await Promise.all(jobs))
+            .filter((n) => (n.sources || [n.source]).some((t) => !down.has(t)));
+          const hidden = await hiddenNumbers(env, numbers.map((n) => n.number));
+          numbers = numbers.filter((n) => !hidden.has(n.number));
+          // Listed again = seen working: refresh visibility (also the
+          // path back for a hidden number reappearing in a source list,
+          // after the return threshold of consecutive sightings).
+          await Promise.all(numbers.slice(0, 60).map((n) =>
+            recordNumberVisibility(env, n.number, slug, n.source, true, n.last_message_at_text)));
           if (!numbers.length && page > 1) return json({ error: "مفيش أرقام تانية في البلد دي" }, 404);
         } else {
           const path = page > 1 ? `/${slug}-Phone-Number/Page/${page}` : `/${slug}-Phone-Number/`;
@@ -4502,6 +4636,11 @@ async function handleApi(request, env, url) {
               uber_status: "uber_unknown", uber_label: "🚗 Uber: مش قادر أحكم، الفحص ما كملش", evidence: { scanned: 0 } };
           }
           verdict.number = number; verdict.country_slug = slug; verdict.checked_at = Date.now();
+          if (verdict.status !== "unknown") {
+            const usable = ["active", "slow", "quiet"].includes(verdict.status);
+            const vis = await recordNumberVisibility(env, number, slug, verdict.source, usable, verdict.last_message_at_text);
+            verdict.visible = vis ? vis.visible : usable;
+          }
           await smsCacheSet(env, `check-result:${slug}:${number}`, verdict);
           await env.DB.prepare(
             `UPDATE saved_numbers SET check_status=?1, check_at=?2, check_detail=?3,
@@ -4831,7 +4970,8 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runCleanup(env).catch(() => {}));
+    if (event?.cron === "17 3 * * *") ctx.waitUntil(runCleanup(env).catch(() => {}));
+    ctx.waitUntil(runNumbersLifecycle(env).catch(() => {}));
   },
 
   async email(message, env, ctx) {
